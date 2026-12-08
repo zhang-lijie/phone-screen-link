@@ -18,6 +18,24 @@ function memoryStorage() {
   };
 }
 
+test('opening and closing the wireless panel toggles the selected-tool class', async () => {
+  const { document, api } = await loadWirelessApp();
+  assert.equal(document.body.classList.contains('wireless-open'), false);
+  api.openWireless();
+  assert.equal(document.body.classList.contains('wireless-open'), true);
+  api.closeWireless();
+  assert.equal(document.body.classList.contains('wireless-open'), false);
+});
+
+test('opening and closing the settings panel toggles the selected-tool class', async () => {
+  const { document, api } = await loadWirelessApp();
+  assert.equal(document.body.classList.contains('settings-open'), false);
+  api.openSettings();
+  assert.equal(document.body.classList.contains('settings-open'), true);
+  api.closeSettings();
+  assert.equal(document.body.classList.contains('settings-open'), false);
+});
+
 test('wireless toolbar entry is injected beside the settings button', () => {
   assert.match(app, /function addWirelessButton\(list\)/);
   assert.match(app, /button\.className = 'control-button wireless-button'/);
@@ -305,7 +323,8 @@ test('stream errors poll bridge health and restart after a replacement phone is 
   assert.match(app, /async function refreshBridgeHealth\(\{ restartOnChange = true \} = \{\}\)/);
   assert.match(app, /activateDevice\(info\.serial\);[\s\S]*?restartStream\('status\.connectPhone'\);/);
   assert.match(app, /options\.onError = \(err\) => \{[\s\S]*?refreshBridgeHealth\(\);/);
-  assert.match(app, /setInterval\(\(\) => \{\s*refreshBridgeHealth\(\);\s*\}, SCREEN_STATE_POLL_MS\);/);
+  assert.match(app, /setInterval\(pollAll, SCREEN_STATE_POLL_MS\);/);
+  assert.match(app, /async function pollAll\(\)[\s\S]*?refreshBridgeHealth\(\)/);
 });
 
 test('wireless modal traps Tab focus and restores the opening control on close', () => {

@@ -51,8 +51,18 @@ export function isMissingAdbError(err) {
   return err?.code === 'ENOENT';
 }
 
+// Bound every adb call: a hung adb (offline device, stuck server) must not
+// wedge a request forever, and huge dumpsys output must not masquerade as a
+// lock-state read failure. Callers treat any throw as fail-closed.
+export const ADB_TIMEOUT_MS = 5_000;
+export const ADB_MAX_BUFFER = 8 * 1024 * 1024;
+
 async function defaultRunner(args, { signal } = {}) {
-  const { stdout } = await execFileAsync(resolveAdbCommand(), args, { signal });
+  const { stdout } = await execFileAsync(resolveAdbCommand(), args, {
+    signal,
+    timeout: ADB_TIMEOUT_MS,
+    maxBuffer: ADB_MAX_BUFFER,
+  });
   return stdout;
 }
 
@@ -375,6 +385,13 @@ export function createAdb(runner = defaultRunner, {
     // the keyguard; the chat lock gate still rejects locked devices.
     async wakeScreen(serial = activeSerial) {
       await runner(['-s', serial, 'shell', 'input', 'keyevent', '224']);
+    },
+
+    // Generic shell escape hatch used by the Termux config importer. The
+    // caller supplies the argv after `shell`, so nothing is interpolated into
+    // a command string.
+    async shell(args, serial = activeSerial) {
+      return runner(['-s', serial, 'shell', ...args]);
     },
 
     async getScreenTimeout(serial = activeSerial) {

@@ -7,7 +7,9 @@
 set -eu
 
 INSTALL_DIR="$HOME/.local/share/phone-screen-link"
-RELEASE_URL="https://github.com/zhang-lijie/phone-screen-link/releases/download/v1.3.0/phone-screen-link-1.3.0.tar.gz"
+RELEASE_VERSION="1.3.0"
+RELEASE_URL="${PHONE_SCREEN_LINK_RELEASE_URL:-https://github.com/zhang-lijie/phone-screen-link/releases/download/v${RELEASE_VERSION}/phone-screen-link-${RELEASE_VERSION}.tar.gz}"
+RELEASE_SHA256="${PHONE_SCREEN_LINK_RELEASE_SHA256:-ab418f44dc4c97bc045272d3c95ec408fcf8dc03658bbe12694532300c3d582a}"
 DRY_RUN="${PHONE_SCREEN_LINK_DRY_RUN:-0}"
 
 OS=$(uname -s)
@@ -65,8 +67,25 @@ else
   exit 1
 fi
 mkdir -p "$TMP/extract"
+
+# Verify the download before extracting or copying anything. The pinned hash
+# belongs to the release above; env overrides are for local testing only.
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL=$(sha256sum "$TMP/pkg.tar.gz" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL=$(shasum -a 256 "$TMP/pkg.tar.gz" | awk '{print $1}')
+else
+  echo "需要 sha256sum 或 shasum 校验安装包。" >&2
+  exit 1
+fi
+if [ "$ACTUAL" != "$RELEASE_SHA256" ]; then
+  echo "安装包校验失败：期望 ${RELEASE_SHA256}，实际 ${ACTUAL}" >&2
+  exit 1
+fi
+
 tar xzf "$TMP/pkg.tar.gz" -C "$TMP/extract"
 SRC=$(find "$TMP/extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+[ -n "$SRC" ] || { echo "安装包中没有找到项目目录。" >&2; exit 1; }
 mkdir -p "$INSTALL_DIR"
 cp -R "$SRC"/. "$INSTALL_DIR"/
 chmod +x "$INSTALL_DIR/install.sh" 2>/dev/null || true

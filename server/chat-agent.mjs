@@ -2,12 +2,29 @@
 // whitelist/schema enforcement, and result feedback. Everything external
 // (ghost MCP, model endpoint) is injectable via `deps` so tests stay fake.
 
-import { chatCompletion as defaultChatCompletion } from './model-client.mjs';
+import { chatCompletion as defaultChatCompletion, chatCompletionStream } from './model-client.mjs';
 import { filterToolDefinitions, isAllowedTool, validateToolArgs } from '../shared/chat-tools.mjs';
 import { resolveCommand } from '../shared/chat-commands.mjs';
 
 const DEFAULT_MAX_STEPS = 8;
 const DEFAULT_MODEL_TIMEOUT_MS = 60_000;
+
+// Older screenshots are dropped from the payload (kept as a text placeholder)
+// so a long tool loop does not resend megabytes of base64 on every step.
+const KEEP_SCREENSHOTS = 2;
+
+function trimScreenshots(messages) {
+  const vision = messages.filter(
+    (m) => Array.isArray(m.content) && m.content.some((p) => p?.type === 'image_url'),
+  );
+  const excess = vision.length - KEEP_SCREENSHOTS;
+  for (let i = 0; i < excess; i += 1) {
+    const index = messages.indexOf(vision[i]);
+    if (index >= 0) {
+      messages[index] = { role: 'user', content: '[older screenshot omitted]' };
+    }
+  }
+}
 
 const STRINGS = {
   zh: {
@@ -256,8 +273,180 @@ export async function runAgentTurn({ config, ghost, userText, lang, deps = {} })
         role: 'user',
         content: [{ type: 'text', text: 'screenshot result:' }, ...imageParts],
       });
+      trimScreenshots(messages);
     }
   }
 
   return { reply: t.maxSteps(maxSteps), steps };
+}
+
+const STREAM_TOOL_RESULT_LIMIT = 500;
+
+function streamToolSummary(name, result) {
+  if (name === 'screenshot') return '[图片]';
+  const text = textOf(result) || '(no output)';
+  return text.length > STREAM_TOOL_RESULT_LIMIT
+    ? `${text.slice(0, STREAM_TOOL_RESULT_LIMIT)}…`
+    : text;
+}
+
+// Streaming twin of runAgentTurn. The authorization rules (lock gate, tool
+// whitelist, schema validation, per-turn serial) are identical; only the
+// model call and the outward events differ.
+export async function runAgentTurnStream({
+  config,
+  ghost,
+  userText,
+  lang,
+  onEvent = () => {},
+  deps = {},
+} = {}) {
+  const turnSerial = deps.getSerial?.() ?? deps.serial ?? ghost?.getSerial?.();
+  const listTools = deps.listTools ?? (() => ghost.listTools());
+  const callTool = deps.callTool ?? ((name, toolArgs) => ghost.callTool(name, toolArgs, turnSerial));
+  const streamCompletion = deps.streamCompletion
+    ?? ((params) => chatCompletionStream({
+      baseUrl: params.baseUrl,
+      model: params.model,
+      apiKey: params.apiKey,
+      messages: params.messages,
+      tools: params.tools,
+      signal: params.signal,
+      onEvent: params.onEvent,
+    }));
+  const stringsForTurn = strings(lang);
+  const maxSteps = Number.isFinite(deps.maxSteps) && deps.maxSteps > 0
+    ? deps.maxSteps
+    : (Number.isFinite(config?.maxSteps) && config.maxSteps > 0 ? config.maxSteps : DEFAULT_MAX_STEPS);
+
+  let locked = true;
+  try {
+    if (typeof deps.isLocked === 'function') {
+      const value = await deps.isLocked(turnSerial);
+      locked = typeof value === 'boolean' ? value : true;
+    }
+  } catch {
+    locked = true;
+  }
+  if (locked) {
+    onEvent({ type: 'content', delta: stringsForTurn.locked });
+    onEvent({ type: 'done' });
+    return;
+  }
+
+  const rawTools = await listTools();
+  const definitions = filterToolDefinitions(rawTools, config);
+  const messages = [
+    { role: 'system', content: stringsForTurn.system(definitions.map((d) => d.function.name).join(', ')) },
+    { role: 'user', content: userText },
+  ];
+
+  // Same bound as the non-streaming path: the timeout cancels the real
+  // fetch; the race bounds streams that ignore it. The caller's signal is
+  // preserved so a client disconnect also aborts the in-flight model call.
+  const timeoutMs = Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0
+    ? deps.timeoutMs
+    : DEFAULT_MODEL_TIMEOUT_MS;
+
+  async function streamStep(params) {
+    let timer;
+    const signals = [AbortSignal.timeout(timeoutMs)];
+    if (deps.signal) signals.push(deps.signal);
+    try {
+      return await Promise.race([
+        streamCompletion({ ...params, signal: AbortSignal.any(signals) }),
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`Model request timed out after ${timeoutMs}ms`)),
+            timeoutMs,
+          );
+        }),
+      ]);
+    } catch (err) {
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        throw new Error(`Model request timed out after ${timeoutMs}ms`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  for (let step = 0; step < maxSteps; step += 1) {
+    let content = '';
+    let reasoning = '';
+    let toolCalls = [];
+    await streamStep({
+      baseUrl: config?.baseUrl,
+      model: config?.model,
+      apiKey: config?.apiKey,
+      messages: [...messages],
+      tools: definitions,
+      onEvent: (event) => {
+        if (event.type === 'reasoning') {
+          reasoning += event.delta;
+          onEvent({ type: 'reasoning', delta: event.delta });
+        } else if (event.type === 'content') {
+          content += event.delta;
+        } else if (event.type === 'done') {
+          toolCalls = Array.isArray(event.toolCalls) ? event.toolCalls : [];
+        }
+      },
+    });
+
+    if (toolCalls.length === 0) {
+      onEvent({ type: 'content', delta: content || stringsForTurn.noContent });
+      onEvent({ type: 'done' });
+      return;
+    }
+
+    const calls = toolCalls.map((call, i) => ({ ...call, id: call.id || `call_${step}_${i}` }));
+    messages.push({
+      role: 'assistant',
+      content: reasoning || content || null,
+      tool_calls: calls.map((call) => ({
+        id: call.id,
+        type: 'function',
+        function: { name: call.name, arguments: JSON.stringify(call.arguments ?? {}) },
+      })),
+    });
+
+    const imageParts = [];
+    for (const call of calls) {
+      const name = call.name;
+      const args = call.arguments ?? {};
+      onEvent({ type: 'tool', name, args });
+      if (!isAllowedTool(name, config)) {
+        onEvent({ type: 'tool_result', name, ok: false, summary: stringsForTurn.refused(name) });
+        onEvent({ type: 'done' });
+        return;
+      }
+      const validation = validateToolArgs(name, args, rawTools);
+      if (!validation.ok) {
+        onEvent({ type: 'tool_result', name, ok: false, summary: stringsForTurn.invalidArgs(name, validation.error) });
+        onEvent({ type: 'done' });
+        return;
+      }
+      const result = await callTool(name, args, turnSerial);
+      const ok = result?.isError !== true;
+      onEvent({ type: 'tool_result', name, ok, summary: streamToolSummary(name, result) });
+      const text = textOf(result);
+      messages.push({
+        role: 'tool',
+        tool_call_id: call.id,
+        content: text !== '' ? text : (name === 'screenshot' ? 'Screenshot captured.' : '(no output)'),
+      });
+      if (name === 'screenshot') {
+        const part = imagePartOf(result);
+        if (part) imageParts.push(part);
+      }
+    }
+    if (imageParts.length > 0) {
+      messages.push({ role: 'user', content: [{ type: 'text', text: 'screenshot result:' }, ...imageParts] });
+      trimScreenshots(messages);
+    }
+  }
+
+  onEvent({ type: 'content', delta: stringsForTurn.maxSteps(maxSteps) });
+  onEvent({ type: 'done' });
 }

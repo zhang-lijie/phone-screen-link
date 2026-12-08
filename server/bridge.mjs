@@ -1,7 +1,9 @@
 import http from 'node:http';
 import { KEY_CODES, WIRELESS_AUTO_WARNING_CODES } from '../shared/keys.mjs';
+import { errorDetail, normalizeHost, normalizePort, redactedErrorDetail } from '../shared/validation.mjs';
 import { chooseDevice } from '../shared/device-selection.mjs';
 import { DEFAULT_USB_SERIAL, isMissingAdbError } from './adb.mjs';
+import { discoverTermuxSources, importTermuxConfig } from './termux-import.mjs';
 
 const DEFAULT_HOST = '127.0.0.1';
 const WIRELESS_WARNING_CODES = new Set(Object.values(WIRELESS_AUTO_WARNING_CODES));
@@ -21,9 +23,15 @@ const PREFLIGHT_METHODS = {
   '/api/devices/select': 'POST, OPTIONS',
   '/keyevent': 'POST, OPTIONS',
   '/chat': 'POST, OPTIONS',
+  '/chat/stream': 'POST, OPTIONS',
   '/api/chat-screen': 'POST, OPTIONS',
   '/api/chat-command': 'POST, OPTIONS',
   '/api/chat-config': 'GET, POST, OPTIONS',
+  '/api/chat-preflight': 'GET, OPTIONS',
+  '/api/chat-preflight/ghost/install': 'POST, OPTIONS',
+  '/api/chat-preflight/import-sources': 'GET, OPTIONS',
+  '/api/chat-preflight/model/import': 'POST, OPTIONS',
+  '/api/chat-preflight/model/test': 'POST, OPTIONS',
   '/api/wireless': 'GET, OPTIONS',
   '/api/wireless/pair': 'POST, OPTIONS',
   '/api/wireless/legacy': 'POST, OPTIONS',
@@ -35,6 +43,17 @@ function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
   res.end(body);
+}
+
+// Shared after readJsonBody: a too-large request has already been answered
+// with 413; malformed JSON still needs the 400 here.
+function bodyError(res, body) {
+  if (body === TOO_LARGE) return true;
+  if (body === INVALID_JSON) {
+    sendJson(res, 400, { error: 'invalid json' });
+    return true;
+  }
+  return false;
 }
 
 function readJsonBody(req, res) {
@@ -71,64 +90,25 @@ function readJsonBody(req, res) {
   });
 }
 
-function errorDetail(err, fallback) {
-  if (err instanceof Error && err.message) return err.message;
-  if (typeof err === 'string' && err) return err;
-  return fallback;
-}
-
-function redactedErrorDetail(err, pairingCode, fallback) {
-  const detail = errorDetail(err, fallback);
-  return pairingCode ? detail.split(pairingCode).join('[redacted]') || fallback : detail;
-}
-
-function validateHost(value, field) {
-  const host = typeof value === 'string' ? value.trim() : '';
-  let valid;
-  if (/^[\d.]+$/.test(host)) {
-    const parts = host.split('.');
-    valid = parts.length === 4 && parts.every((part) => (
-      /^\d{1,3}$/.test(part) && Number(part) <= 255
-    ));
-  } else {
-    valid = host.length <= 253 && host.split('.').every((label) => (
-      label.length >= 1
-      && label.length <= 63
-      && /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label)
-    ));
-  }
-  if (!valid) throw new Error(`${field} must be a valid IPv4 address or hostname`);
-}
-
-function validatePort(value, field) {
-  const text = typeof value === 'string' ? value.trim() : value;
-  const port = typeof text === 'number' ? text : (
-    typeof text === 'string' && /^\d+$/.test(text) ? Number(text) : NaN
-  );
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`${field} must be an integer between 1 and 65535`);
-  }
-}
-
 function validatePairingInput(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('pairing input is required');
   }
-  validateHost(input.pairHost, 'pairHost');
-  validatePort(input.pairPort, 'pairPort');
+  normalizeHost(input.pairHost, 'pairHost');
+  normalizePort(input.pairPort, 'pairPort');
   if (typeof input.pairCode !== 'string' || !/^\d{6}$/.test(input.pairCode)) {
     throw new Error('pairCode must be exactly 6 digits');
   }
-  validateHost(input.connectHost, 'connectHost');
-  validatePort(input.connectPort, 'connectPort');
+  normalizeHost(input.connectHost, 'connectHost');
+  normalizePort(input.connectPort, 'connectPort');
 }
 
 function validateLegacyInput(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('legacy input is required');
   }
-  validateHost(input.host, 'host');
-  validatePort(input.port, 'port');
+  normalizeHost(input.host, 'host');
+  normalizePort(input.port, 'port');
   if (input.enableTcpip !== undefined && typeof input.enableTcpip !== 'boolean') {
     throw new Error('enableTcpip must be a boolean');
   }
@@ -171,6 +151,7 @@ export function createBridge({
   port,
   chatConfig,
   chat,
+  chatPreflight = null,
   connectionService,
   preferredSerial = DEFAULT_USB_SERIAL,
 }) {
@@ -267,6 +248,385 @@ export function createBridge({
     return serial;
   }
 
+  async function handleHealth(req, res) {
+    // Reuse the same device enumeration resolveSerial already needs: a second
+    // `adb get-state` here doubled the process count of every health poll.
+    const { devices } = await deviceState();
+    const serial = await resolveSerial(devices);
+    const mode = activeMode();
+    let online = false;
+    if (serial) {
+      if (mode !== 'wifi' && Array.isArray(devices)) {
+        online = devices.some((device) => device.serial === serial && device.state === 'device');
+      } else {
+        online = await adb.isOnline(serial);
+      }
+    }
+    sendJson(res, 200, { ok: true, online, serial, mode });
+  }
+  async function handleDevices(req, res) {
+    const { devices, adbMissing } = await deviceState();
+    const selected = await resolveSerial(devices);
+    sendJson(res, 200, {
+      devices: devices ?? [], selected, adbMissing, preferred: preferredSerial,
+    });
+  }
+  async function handleDeviceSelect(req, res) {
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    const serial = body?.serial;
+    if (typeof serial !== 'string' || serial === '') {
+      sendJson(res, 400, { error: 'serial required' });
+      return;
+    }
+    // Validate against the live list, but do not resolve (and apply) an
+    // intermediate preferred device just to replace it immediately.
+    const { devices } = await deviceState();
+    if (!Array.isArray(devices)
+      || !devices.some((device) => device.serial === serial && device.selectable)) {
+      sendJson(res, 409, { error: 'device not available' });
+      return;
+    }
+    applyConnection(serial);
+    sendJson(res, 200, { ok: true, selected: serial });
+  }
+  async function handleWireless(req, res) {
+    if (!connectionService) {
+      sendJson(res, 503, { error: 'wireless connection unavailable' });
+      return;
+    }
+    try {
+      sendJson(res, 200, wirelessStatusPayload(await connectionService.status()));
+    } catch (err) {
+      sendJson(res, 502, { error: errorDetail(err, 'wireless status failed') });
+    }
+  }
+  async function handleWirelessAuto(req, res) {
+    if (!connectionService || typeof connectionService.discoverWirelessConfig !== 'function') {
+      sendJson(res, 503, { error: 'wireless connection unavailable' });
+      return;
+    }
+    try {
+      const discovery = await connectionService.discoverWirelessConfig();
+      sendJson(res, 200, wirelessDiscoveryPayload(discovery));
+    } catch (err) {
+      if (err?.code === 'USB_OFFLINE') {
+        sendJson(res, 409, { error: errorDetail(err, 'USB device is offline') });
+        return;
+      }
+      sendJson(res, 502, { error: errorDetail(err, 'wireless auto discovery failed') });
+    }
+  }
+  async function handleWirelessPair(req, res) {
+    if (!connectionService) {
+      sendJson(res, 503, { error: 'wireless connection unavailable' });
+      return;
+    }
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    try {
+      validatePairingInput(body);
+    } catch (err) {
+      sendJson(res, 400, { error: errorDetail(err, 'invalid pairing input') });
+      return;
+    }
+    try {
+      const status = await connectionService.pairAndConnect(body);
+      sendJson(res, 200, wirelessStatusPayload(status));
+    } catch (err) {
+      sendJson(res, 502, {
+        error: redactedErrorDetail(err, body.pairCode, 'wireless pairing failed'),
+      });
+    }
+  }
+  async function handleWirelessLegacy(req, res) {
+    if (!connectionService || typeof connectionService.connectLegacy !== 'function') {
+      sendJson(res, 503, { error: 'wireless connection unavailable' });
+      return;
+    }
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    try {
+      validateLegacyInput(body);
+    } catch (err) {
+      sendJson(res, 400, { error: errorDetail(err, 'invalid legacy input') });
+      return;
+    }
+    try {
+      const status = await connectionService.connectLegacy(body);
+      sendJson(res, 200, wirelessStatusPayload(status));
+    } catch (err) {
+      if (err?.code === 'USB_OFFLINE') {
+        sendJson(res, 409, { error: errorDetail(err, 'USB device is offline') });
+        return;
+      }
+      sendJson(res, 502, { error: errorDetail(err, 'legacy wireless connect failed') });
+    }
+  }
+  async function handleWirelessUsb(req, res) {
+    if (!connectionService) {
+      sendJson(res, 503, { error: 'wireless connection unavailable' });
+      return;
+    }
+    try {
+      sendJson(res, 200, wirelessStatusPayload(await connectionService.switchToUsb()));
+    } catch (err) {
+      sendJson(res, 502, { error: errorDetail(err, 'usb switch failed') });
+    }
+  }
+  async function handleKeyevent(req, res) {
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    const key = body?.key;
+    if (typeof key !== 'string' || !Object.hasOwn(KEY_CODES, key)) {
+      sendJson(res, 400, { error: 'unknown key' });
+      return;
+    }
+    const serial = await requireSelected(res);
+    if (!serial) return;
+    if (!(await adb.isOnline(serial))) {
+      sendJson(res, 503, { error: 'device offline' });
+      return;
+    }
+    await adb.keyEvent(key, serial);
+    sendJson(res, 200, { ok: true });
+  }
+  async function handleChatStream(req, res) {
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    if (!body || typeof body.message !== 'string') {
+      sendJson(res, 400, { error: 'message required' });
+      return;
+    }
+    if (!chat?.runStream || !chatConfig || (typeof chat.isAvailable === 'function' && !chat.isAvailable())) {
+      sendJson(res, 503, { error: 'chat unavailable' });
+      return;
+    }
+    const config = chatConfig.load();
+    if (config.enabled !== true || typeof config.model !== 'string' || config.model === '') {
+      sendJson(res, 503, { error: 'chat disabled' });
+      return;
+    }
+    const serial = await requireSelected(res);
+    if (!serial) return;
+
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    const sendEvent = (event) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    };
+    const controller = new AbortController();
+    // `req` 'close' fires as soon as the request body is fully read, which
+    // is long before the client is done with the stream. Listen on the
+    // response instead: it closes only when the client actually disconnects.
+    const onClose = () => controller.abort();
+    res.on('close', onClose);
+    try {
+      await chat.runStream(body.message, typeof body.lang === 'string' ? body.lang : undefined, config, sendEvent, controller.signal);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      sendEvent({ type: 'error', message: detail });
+    } finally {
+      res.off('close', onClose);
+      if (!res.writableEnded) res.end();
+    }
+  }
+  async function handleChat(req, res) {
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    // The request body is never trusted for configuration: only `message`
+    // and `lang` are read from it. Enablement and model come from the
+    // backend store and are checked before the agent can reach the model.
+    if (body === null || typeof body !== 'object') {
+      sendJson(res, 400, { error: 'message required' });
+      return;
+    }
+    const message = body.message;
+    if (typeof message !== 'string') {
+      sendJson(res, 400, { error: 'message required' });
+      return;
+    }
+    const lang = typeof body.lang === 'string' ? body.lang : undefined;
+    if (!chat || !chatConfig || (typeof chat.isAvailable === 'function' && !chat.isAvailable())) {
+      sendJson(res, 503, { error: 'chat unavailable' });
+      return;
+    }
+    const config = chatConfig.load();
+    if (config.enabled !== true || typeof config.model !== 'string' || config.model === '') {
+      sendJson(res, 503, { error: 'chat disabled' });
+      return;
+    }
+    if (!(await requireSelected(res))) return;
+    // Model/tool failures carry readable messages (model-client, agent
+    // timeout): surface them as 502 so the frontend can show them in a
+    // bubble. The config loaded for the gate is handed to the agent so
+    // the store is read exactly once per request (no TOCTOU re-load).
+    let result;
+    try {
+      result = await chat.run(message, lang, config);
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : 'chat request failed';
+      sendJson(res, 502, { error: detail });
+      return;
+    }
+    sendJson(res, 200, { reply: result.reply, steps: result.steps });
+  }
+  async function handleChatScreen(req, res) {
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    const action = body?.action;
+    if (action !== 'wake' && action !== 'restore') {
+      sendJson(res, 400, { error: 'invalid action' });
+      return;
+    }
+    const serial = await requireSelected(res);
+    if (!serial) return;
+    if (!(await adb.isOnline(serial))) {
+      sendJson(res, 503, { error: 'device offline' });
+      return;
+    }
+    try {
+      if (action === 'wake') {
+        if (savedScreenTimeout === null) {
+          const current = await adb.getScreenTimeout(serial);
+          if (current !== null) savedScreenTimeout = current;
+        }
+        await adb.wakeScreen(serial);
+        await adb.setScreenTimeout(60 * 60 * 1000, serial); // keep awake for 1h while chatting
+      } else {
+        if (savedScreenTimeout !== null) {
+          await adb.setScreenTimeout(savedScreenTimeout, serial);
+          savedScreenTimeout = null;
+        }
+      }
+      sendJson(res, 200, { ok: true });
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : 'screen control failed';
+      sendJson(res, 502, { error: detail });
+    }
+  }
+  async function handleChatCommand(req, res) {
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    if (body === null || typeof body !== 'object' || typeof body.command !== 'string') {
+      sendJson(res, 400, { error: 'command required' });
+      return;
+    }
+    const lang = typeof body.lang === 'string' ? body.lang : undefined;
+    if (!chat?.runCommand) {
+      sendJson(res, 503, { error: 'chat unavailable' });
+      return;
+    }
+    if (!(await requireSelected(res))) return;
+    try {
+      const result = await chat.runCommand(body.command, lang);
+      sendJson(res, 200, { reply: result.reply, ok: result.ok, steps: result.steps });
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : 'command failed';
+      sendJson(res, 502, { error: detail });
+    }
+  }
+  async function handleChatConfig(req, res) {
+    if (!chatConfig) {
+      sendJson(res, 503, { error: 'chat config unavailable' });
+      return;
+    }
+    if (req.method === 'GET') {
+      sendJson(res, 200, chatConfig.publicConfig());
+      return;
+    }
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    sendJson(res, 200, chatConfig.save(body));
+  }
+  async function handleModelTest(req, res) {
+    if (!chatPreflight) {
+      sendJson(res, 503, { error: 'chat preflight unavailable' });
+      return;
+    }
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    const candidate = {};
+    for (const key of ['baseUrl', 'model', 'apiKey']) {
+      if (body !== null && typeof body[key] === 'string') candidate[key] = body[key];
+    }
+    sendJson(res, 200, await chatPreflight.testModel(candidate));
+  }
+  async function handlePreflight(req, res) {
+    if (!chatPreflight) {
+      sendJson(res, 503, { error: 'chat preflight unavailable' });
+      return;
+    }
+    const [ghost, model] = await Promise.all([
+      chatPreflight.checkGhost(),
+      chatPreflight.checkModel(),
+    ]);
+    sendJson(res, 200, { ghost, model });
+  }
+  async function handleGhostInstall(req, res) {
+    if (!chatPreflight) {
+      sendJson(res, 503, { error: 'chat preflight unavailable' });
+      return;
+    }
+    sendJson(res, 200, await chatPreflight.installGhost());
+  }
+  async function handleImportSources(req, res) {
+    if (typeof adb.shell !== 'function') {
+      sendJson(res, 503, { error: 'config import unavailable' });
+      return;
+    }
+    const sources = await discoverTermuxSources({
+      adb,
+      serial: (await resolveSerial()) ?? activeSerial() ?? DEFAULT_USB_SERIAL,
+    });
+    sendJson(res, 200, { sources });
+  }
+  async function handleModelImport(req, res) {
+    if (!chatConfig || typeof adb.shell !== 'function') {
+      sendJson(res, 503, { error: 'config import unavailable' });
+      return;
+    }
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    const serial = await requireSelected(res);
+    if (!serial) return;
+    const result = await importTermuxConfig({
+      adb,
+      serial,
+      sourceId: typeof body?.sourceId === 'string' ? body.sourceId : 'codex',
+      chatConfig,
+    });
+    sendJson(res, result.ok ? 200 : 502, result);
+  }
+
+  const ROUTES = new Map([
+    ['GET /health', handleHealth],
+    ['GET /api/devices', handleDevices],
+    ['POST /api/devices/select', handleDeviceSelect],
+    ['GET /api/wireless', handleWireless],
+    ['POST /api/wireless/auto', handleWirelessAuto],
+    ['POST /api/wireless/pair', handleWirelessPair],
+    ['POST /api/wireless/legacy', handleWirelessLegacy],
+    ['POST /api/wireless/usb', handleWirelessUsb],
+    ['POST /keyevent', handleKeyevent],
+    ['POST /chat/stream', handleChatStream],
+    ['POST /chat', handleChat],
+    ['POST /api/chat-screen', handleChatScreen],
+    ['POST /api/chat-command', handleChatCommand],
+    ['GET /api/chat-config', handleChatConfig],
+    ['POST /api/chat-config', handleChatConfig],
+    ['POST /api/chat-preflight/model/test', handleModelTest],
+    ['GET /api/chat-preflight', handlePreflight],
+    ['POST /api/chat-preflight/ghost/install', handleGhostInstall],
+    ['GET /api/chat-preflight/import-sources', handleImportSources],
+    ['POST /api/chat-preflight/model/import', handleModelImport],
+  ]);
+
   async function handleRequest(req, res) {
     try {
       const { pathname } = new URL(req.url, 'http://localhost');
@@ -295,302 +655,9 @@ export function createBridge({
         return;
       }
 
-      if (req.method === 'GET' && pathname === '/health') {
-        const serial = await resolveSerial();
-        const mode = activeMode();
-        const online = serial ? await adb.isOnline(serial) : false;
-        sendJson(res, 200, { ok: true, online, serial, mode });
-        return;
-      }
-
-      if (req.method === 'GET' && pathname === '/api/devices') {
-        const { devices, adbMissing } = await deviceState();
-        const selected = await resolveSerial(devices);
-        sendJson(res, 200, {
-          devices: devices ?? [], selected, adbMissing, preferred: preferredSerial,
-        });
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/api/devices/select') {
-        const body = await readJsonBody(req, res);
-        if (body === TOO_LARGE) return;
-        if (body === INVALID_JSON) {
-          sendJson(res, 400, { error: 'invalid json' });
-          return;
-        }
-        const serial = body?.serial;
-        if (typeof serial !== 'string' || serial === '') {
-          sendJson(res, 400, { error: 'serial required' });
-          return;
-        }
-        // Validate against the live list, but do not resolve (and apply) an
-        // intermediate preferred device just to replace it immediately.
-        const { devices } = await deviceState();
-        if (!Array.isArray(devices)
-          || !devices.some((device) => device.serial === serial && device.selectable)) {
-          sendJson(res, 409, { error: 'device not available' });
-          return;
-        }
-        applyConnection(serial);
-        sendJson(res, 200, { ok: true, selected: serial });
-        return;
-      }
-
-      if (req.method === 'GET' && pathname === '/api/wireless') {
-        if (!connectionService) {
-          sendJson(res, 503, { error: 'wireless connection unavailable' });
-          return;
-        }
-        try {
-          sendJson(res, 200, wirelessStatusPayload(await connectionService.status()));
-        } catch (err) {
-          sendJson(res, 502, { error: errorDetail(err, 'wireless status failed') });
-        }
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/api/wireless/auto') {
-        if (!connectionService || typeof connectionService.discoverWirelessConfig !== 'function') {
-          sendJson(res, 503, { error: 'wireless connection unavailable' });
-          return;
-        }
-        try {
-          const discovery = await connectionService.discoverWirelessConfig();
-          sendJson(res, 200, wirelessDiscoveryPayload(discovery));
-        } catch (err) {
-          if (err?.code === 'USB_OFFLINE') {
-            sendJson(res, 409, { error: errorDetail(err, 'USB device is offline') });
-            return;
-          }
-          sendJson(res, 502, { error: errorDetail(err, 'wireless auto discovery failed') });
-        }
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/api/wireless/pair') {
-        if (!connectionService) {
-          sendJson(res, 503, { error: 'wireless connection unavailable' });
-          return;
-        }
-        const body = await readJsonBody(req, res);
-        if (body === TOO_LARGE) return;
-        if (body === INVALID_JSON) {
-          sendJson(res, 400, { error: 'invalid json' });
-          return;
-        }
-        try {
-          validatePairingInput(body);
-        } catch (err) {
-          sendJson(res, 400, { error: errorDetail(err, 'invalid pairing input') });
-          return;
-        }
-        try {
-          const status = await connectionService.pairAndConnect(body);
-          sendJson(res, 200, wirelessStatusPayload(status));
-        } catch (err) {
-          sendJson(res, 502, {
-            error: redactedErrorDetail(err, body.pairCode, 'wireless pairing failed'),
-          });
-        }
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/api/wireless/legacy') {
-        if (!connectionService || typeof connectionService.connectLegacy !== 'function') {
-          sendJson(res, 503, { error: 'wireless connection unavailable' });
-          return;
-        }
-        const body = await readJsonBody(req, res);
-        if (body === TOO_LARGE) return;
-        if (body === INVALID_JSON) {
-          sendJson(res, 400, { error: 'invalid json' });
-          return;
-        }
-        try {
-          validateLegacyInput(body);
-        } catch (err) {
-          sendJson(res, 400, { error: errorDetail(err, 'invalid legacy input') });
-          return;
-        }
-        try {
-          const status = await connectionService.connectLegacy(body);
-          sendJson(res, 200, wirelessStatusPayload(status));
-        } catch (err) {
-          if (err?.code === 'USB_OFFLINE') {
-            sendJson(res, 409, { error: errorDetail(err, 'USB device is offline') });
-            return;
-          }
-          sendJson(res, 502, { error: errorDetail(err, 'legacy wireless connect failed') });
-        }
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/api/wireless/usb') {
-        if (!connectionService) {
-          sendJson(res, 503, { error: 'wireless connection unavailable' });
-          return;
-        }
-        try {
-          sendJson(res, 200, wirelessStatusPayload(await connectionService.switchToUsb()));
-        } catch (err) {
-          sendJson(res, 502, { error: errorDetail(err, 'usb switch failed') });
-        }
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/keyevent') {
-        const body = await readJsonBody(req, res);
-        if (body === TOO_LARGE) return;
-        if (body === INVALID_JSON) {
-          sendJson(res, 400, { error: 'invalid json' });
-          return;
-        }
-        const key = body?.key;
-        if (typeof key !== 'string' || !Object.hasOwn(KEY_CODES, key)) {
-          sendJson(res, 400, { error: 'unknown key' });
-          return;
-        }
-        const serial = await requireSelected(res);
-        if (!serial) return;
-        if (!(await adb.isOnline(serial))) {
-          sendJson(res, 503, { error: 'device offline' });
-          return;
-        }
-        await adb.keyEvent(key, serial);
-        sendJson(res, 200, { ok: true });
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/chat') {
-        const body = await readJsonBody(req, res);
-        if (body === TOO_LARGE) return;
-        if (body === INVALID_JSON) {
-          sendJson(res, 400, { error: 'invalid json' });
-          return;
-        }
-        // The request body is never trusted for configuration: only `message`
-        // and `lang` are read from it. Enablement and model come from the
-        // backend store and are checked before the agent can reach the model.
-        if (body === null || typeof body !== 'object') {
-          sendJson(res, 400, { error: 'message required' });
-          return;
-        }
-        const message = body.message;
-        if (typeof message !== 'string') {
-          sendJson(res, 400, { error: 'message required' });
-          return;
-        }
-        const lang = typeof body.lang === 'string' ? body.lang : undefined;
-        if (!chat || !chatConfig) {
-          sendJson(res, 503, { error: 'chat unavailable' });
-          return;
-        }
-        const config = chatConfig.load();
-        if (config.enabled !== true || typeof config.model !== 'string' || config.model === '') {
-          sendJson(res, 503, { error: 'chat disabled' });
-          return;
-        }
-        if (!(await requireSelected(res))) return;
-        // Model/tool failures carry readable messages (model-client, agent
-        // timeout): surface them as 502 so the frontend can show them in a
-        // bubble. The config loaded for the gate is handed to the agent so
-        // the store is read exactly once per request (no TOCTOU re-load).
-        let result;
-        try {
-          result = await chat.run(message, lang, config);
-        } catch (err) {
-          const detail = err instanceof Error && err.message ? err.message : 'chat request failed';
-          sendJson(res, 502, { error: detail });
-          return;
-        }
-        sendJson(res, 200, { reply: result.reply, steps: result.steps });
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/api/chat-screen') {
-        const body = await readJsonBody(req, res);
-        if (body === TOO_LARGE) return;
-        if (body === INVALID_JSON) {
-          sendJson(res, 400, { error: 'invalid json' });
-          return;
-        }
-        const action = body?.action;
-        if (action !== 'wake' && action !== 'restore') {
-          sendJson(res, 400, { error: 'invalid action' });
-          return;
-        }
-        const serial = await requireSelected(res);
-        if (!serial) return;
-        if (!(await adb.isOnline(serial))) {
-          sendJson(res, 503, { error: 'device offline' });
-          return;
-        }
-        try {
-          if (action === 'wake') {
-            if (savedScreenTimeout === null) {
-              const current = await adb.getScreenTimeout(serial);
-              if (current !== null) savedScreenTimeout = current;
-            }
-            await adb.wakeScreen(serial);
-            await adb.setScreenTimeout(60 * 60 * 1000, serial); // keep awake for 1h while chatting
-          } else {
-            if (savedScreenTimeout !== null) {
-              await adb.setScreenTimeout(savedScreenTimeout, serial);
-              savedScreenTimeout = null;
-            }
-          }
-          sendJson(res, 200, { ok: true });
-        } catch (err) {
-          const detail = err instanceof Error && err.message ? err.message : 'screen control failed';
-          sendJson(res, 502, { error: detail });
-        }
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/api/chat-command') {
-        const body = await readJsonBody(req, res);
-        if (body === TOO_LARGE) return;
-        if (body === INVALID_JSON) {
-          sendJson(res, 400, { error: 'invalid json' });
-          return;
-        }
-        if (body === null || typeof body !== 'object' || typeof body.command !== 'string') {
-          sendJson(res, 400, { error: 'command required' });
-          return;
-        }
-        const lang = typeof body.lang === 'string' ? body.lang : undefined;
-        if (!chat?.runCommand) {
-          sendJson(res, 503, { error: 'chat unavailable' });
-          return;
-        }
-        if (!(await requireSelected(res))) return;
-        try {
-          const result = await chat.runCommand(body.command, lang);
-          sendJson(res, 200, { reply: result.reply, ok: result.ok, steps: result.steps });
-        } catch (err) {
-          const detail = err instanceof Error && err.message ? err.message : 'command failed';
-          sendJson(res, 502, { error: detail });
-        }
-        return;
-      }
-
-      if (pathname === '/api/chat-config' && (req.method === 'GET' || req.method === 'POST')) {
-        if (!chatConfig) {
-          sendJson(res, 503, { error: 'chat config unavailable' });
-          return;
-        }
-        if (req.method === 'GET') {
-          sendJson(res, 200, chatConfig.publicConfig());
-          return;
-        }
-        const body = await readJsonBody(req, res);
-        if (body === TOO_LARGE) return;
-        if (body === INVALID_JSON) {
-          sendJson(res, 400, { error: 'invalid json' });
-          return;
-        }
-        sendJson(res, 200, chatConfig.save(body));
+      const handler = ROUTES.get(`${req.method} ${pathname}`);
+      if (handler) {
+        await handler(req, res);
         return;
       }
 

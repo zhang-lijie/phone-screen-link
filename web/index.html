@@ -3,6 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Loopback-only app: no third-party resources. Tighten what the engine's
+       dynamically created DOM can load; 'unsafe-inline' styles are required
+       because the engine writes inline style attributes on its canvas layer. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' http://127.0.0.1:8100 http://localhost:8100 ws: wss:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'">
   <title data-i18n="app.title">Phone Screen Link</title>
   <!-- The engine builds its own DOM (device-view / video / control-buttons-list).
        Its stylesheet carries the layout rules for that DOM; without it the
@@ -40,7 +44,9 @@
       <header class="chat-head">
         <h2 id="chat-title" data-i18n="chat.title">Chat assistant</h2>
         <div class="chat-head-actions">
-          <button type="button" id="chat-dock" title="Dock chat beside the screen" aria-label="Dock chat beside the screen" aria-pressed="false">
+          <button type="button" id="chat-font-decrease" data-i18n-aria="chat.fontDecrease" aria-label="Decrease message text size" title="A−">A−</button>
+          <button type="button" id="chat-font-increase" data-i18n-aria="chat.fontIncrease" aria-label="Increase message text size" title="A+">A+</button>
+          <button type="button" id="chat-dock" data-i18n-aria="chat.dock" title="Dock chat beside the screen" aria-label="Dock chat beside the screen" aria-pressed="false">
             <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
               <path d="M3 4h8v16H3V4zm10 0h8v16h-8V4z"/>
             </svg>
@@ -57,11 +63,19 @@
           <input type="text" id="chat-input" data-i18n-placeholder="chat.placeholder" placeholder="Ask something" autocomplete="off">
           <div id="chat-suggestions" class="chat-suggestions" hidden></div>
         </div>
-        <button type="submit" id="chat-send" data-i18n="chat.send">Send</button>
+        <button type="submit" id="chat-send" data-i18n="chat.send" data-i18n-aria="chat.send" title="Send">Send</button>
+        <button type="button" id="chat-stop" data-i18n-aria="chat.stop" aria-label="Stop generating" title="Stop generating" disabled>
+          <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true">
+            <rect x="5" y="5" width="14" height="14" rx="2"/>
+          </svg>
+        </button>
+        <button type="button" id="chat-clear" data-i18n-aria="chat.clear" aria-label="Clear chat" title="Clear chat">
+          <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true">
+            <path d="M6 7h12l-1 13H7L6 7zm3-3h6l1 2H8l1-2z"/>
+          </svg>
+        </button>
       </form>
-      <footer class="chat-actions">
-        <button type="button" id="chat-clear" data-i18n="chat.clear">Clear chat</button>
-      </footer>
+      <div id="chat-resize" class="chat-resize" role="separator" aria-label="Resize chat" aria-orientation="vertical" title="Resize chat"></div>
     </section>
     </div>
     <div class="status-row">
@@ -69,8 +83,8 @@
       <div id="status" role="status" aria-live="polite"></div>
     </div>
   </main>
-  <!-- Chat entry point. Hidden until GET /api/chat-config reports enabled. -->
-  <button type="button" id="chat-fab" class="chat-fab" hidden>
+  <!-- Chat entry point is always available; the preflight prompt decides what happens on click. -->
+  <button type="button" id="chat-fab" class="chat-fab">
     <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
       <path d="M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zm-9 9H6v-2h5v2zm7 0h-5v-2h5v2z"/>
     </svg>
@@ -82,6 +96,20 @@
         <button type="button" id="device-close" data-i18n-aria="device.close" aria-label="Close">&times;</button>
       </header>
       <ul id="device-list" class="device-list"></ul>
+    </section>
+  </div>
+  <div id="chat-gate-overlay" class="settings-overlay" hidden>
+    <section class="settings-panel chat-gate-panel" role="dialog" aria-modal="true" aria-labelledby="chat-gate-title">
+      <header class="settings-head">
+        <h2 id="chat-gate-title" data-i18n="chat.gate.title">Chat assistant</h2>
+        <button type="button" id="chat-gate-close" data-i18n-aria="chat.gate.close" aria-label="Close">&times;</button>
+      </header>
+      <p id="chat-gate-message" class="settings-note" role="status" aria-live="polite"></p>
+      <footer class="settings-actions">
+        <button type="button" id="chat-gate-retry" data-i18n="chat.gate.retry">Retry</button>
+        <button type="button" id="chat-gate-install" data-i18n="chat.gate.install" hidden>Install ghost</button>
+        <button type="button" id="chat-gate-settings" data-i18n="chat.gate.settings" hidden>Open settings</button>
+      </footer>
     </section>
   </div>
   <div id="settings-overlay" class="settings-overlay" hidden>
@@ -239,6 +267,12 @@
         <input type="number" id="set-chat-max-steps" min="1" max="100" step="1">
       </label>
       <p class="settings-note" data-i18n="chat.settings.note">Chat settings are stored by the local backend.</p>
+      <div class="settings-actions chat-settings-import">
+        <span id="chat-settings-import-status" class="chat-settings-status" role="status" aria-live="polite"></span>
+        <div id="chat-settings-import-sources" class="settings-actions"></div>
+        <button type="button" id="chat-settings-import" data-i18n="chat.settings.import">Import from phone</button>
+        <button type="button" id="chat-settings-import-confirm" data-i18n="chat.settings.importConfirm" hidden>Import</button>
+      </div>
       <div class="settings-actions chat-settings-save">
         <span id="chat-settings-status" class="chat-settings-status" role="status" aria-live="polite"></span>
         <button type="button" id="chat-settings-save" data-i18n="chat.settings.save">Save chat settings</button>

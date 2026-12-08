@@ -24,7 +24,15 @@ import {
   buildStreamOptions,
   canDock,
   CHAT_INPUT_MODE_IDS,
+  CHAT_FONT_SCALE_KEY,
+  CHAT_SIZE_KEY,
   chatInputModeTargets,
+  clampChatSize,
+  clampChatFontScale,
+  readChatFontScale,
+  readChatSize,
+  writeChatFontScale,
+  writeChatSize,
   clampDockStreamWidth,
   clampPanelPosition,
   effectiveLanguage,
@@ -351,6 +359,48 @@ test('chat dock splitter: ratio persistence validates 0..1', () => {
   assert.equal(readChatSplitRatio(storage), null, 'out-of-range rejected');
   store.set(CHAT_SPLIT_KEY, 'not a number');
   assert.equal(readChatSplitRatio(storage), null);
+});
+
+test('chat size is clamped to a usable range', () => {
+  assert.deepEqual(clampChatSize(320, 260), { width: 320, height: 260 });
+  assert.deepEqual(clampChatSize(10, -5), { width: 280, height: 200 });
+  assert.deepEqual(clampChatSize(9999, 9999), { width: 720, height: 600 });
+  assert.deepEqual(clampChatSize('x', null), { width: 340, height: 440 });
+});
+
+test('chat size persists in localStorage', () => {
+  const data = new Map();
+  const storage = {
+    getItem: (key) => (data.has(key) ? data.get(key) : null),
+    setItem: (key, value) => data.set(key, String(value)),
+    removeItem: (key) => data.delete(key),
+  };
+  assert.deepEqual(readChatSize(storage), null);
+  writeChatSize(storage, { width: 400, height: 500 });
+  assert.deepEqual(readChatSize(storage), { width: 400, height: 500 });
+  assert.equal(JSON.parse(data.get(CHAT_SIZE_KEY)).width, 400);
+});
+
+test('chat font scale is clamped to a readable range', () => {
+  assert.equal(clampChatFontScale(1), 1);
+  assert.equal(clampChatFontScale(0.2), 0.8);
+  assert.equal(clampChatFontScale(9), 1.6);
+  assert.equal(clampChatFontScale('garbage'), 1);
+});
+
+test('chat font scale persists in localStorage', () => {
+  const data = new Map();
+  const storage = {
+    getItem: (key) => (data.has(key) ? data.get(key) : null),
+    setItem: (key, value) => data.set(key, String(value)),
+    removeItem: (key) => data.delete(key),
+  };
+  assert.equal(readChatFontScale(storage), 1);
+  writeChatFontScale(storage, 1.3);
+  assert.equal(readChatFontScale(storage), 1.3);
+  assert.equal(data.get(CHAT_FONT_SCALE_KEY), '1.3');
+  writeChatFontScale(storage, 99);
+  assert.equal(readChatFontScale(storage), 1.6);
 });
 
 test('chat input mode targets: chat open unchecks all, close restores defaults', () => {

@@ -8,6 +8,7 @@ leaves the machine; the API Key is never logged or echoed.
 import collections
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -21,6 +22,17 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(os.environ.get("PHONE_SCREEN_LINK_ROOT", str(Path(__file__).resolve().parents[1])))
 STATE_DIR = PROJECT_ROOT / "state"
+
+# A serial is interpolated into start.sh, which is then executed. Android
+# serials (USB or host:port) need only these characters; anything else is
+# rejected so shell metacharacters can never reach the script.
+SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+
+def normalize_serial(value):
+    text = str(value or "").strip()
+    return text if SERIAL_RE.fullmatch(text) else ""
+
 
 _log_lock = threading.Lock()
 _logs = collections.deque(maxlen=200)
@@ -197,19 +209,22 @@ def write_installer_config(root, serial):
     state.mkdir(parents=True, exist_ok=True)
     config = _read_config(state / "installer.json", {"serial": ""})
     if serial:
-        config["serial"] = str(serial)
+        config["serial"] = normalize_serial(serial)
     _write_0600(state / "installer.json", config)
     return config
 
 
 def make_start_script(root, serial):
     root = Path(root)
+    safe_serial = normalize_serial(serial)
+    if not safe_serial:
+        raise ValueError("invalid device serial")
     return (
         "#!/bin/sh\n"
         'cd "$(dirname "$0")"\n'
         'export PHONE_SERIAL="%s"\n'
         'export PATH="$PWD/engine/dependencies/adb:$PATH"\n'
-        "exec npm start\n" % serial
+        "exec npm start\n" % safe_serial
     )
 
 

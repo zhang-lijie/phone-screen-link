@@ -7,6 +7,15 @@ import {
   DEFAULT_WIRELESS_PAIRING,
   ENGINE_TEXT_KEYS,
   CHAT_INPUT_MODE_IDS,
+  CHAT_FONT_SCALE_MIN,
+  CHAT_FONT_SCALE_MAX,
+  CHAT_FONT_SCALE_STEP,
+  clampChatFontScale,
+  clampChatSize,
+  readChatFontScale,
+  readChatSize,
+  writeChatFontScale,
+  writeChatSize,
   WIRELESS_PAIRING_FIELDS,
   canDock,
   chatInputModeTargets,
@@ -54,7 +63,13 @@ const DEVICE_POLL_MS = 2000;
 const REMEMBERED_DEVICE_KEY = 'phoneLinkDevice';
 const BRIDGE_URL = `${BRIDGE_BASE}/keyevent`;
 const CHAT_CONFIG_URL = `${BRIDGE_BASE}/api/chat-config`;
+const CHAT_PREFLIGHT_URL = `${BRIDGE_BASE}/api/chat-preflight`;
+const CHAT_GHOST_INSTALL_URL = `${BRIDGE_BASE}/api/chat-preflight/ghost/install`;
+const CHAT_IMPORT_SOURCES_URL = `${BRIDGE_BASE}/api/chat-preflight/import-sources`;
+const CHAT_MODEL_IMPORT_URL = `${BRIDGE_BASE}/api/chat-preflight/model/import`;
+const CHAT_MODEL_TEST_URL = `${BRIDGE_BASE}/api/chat-preflight/model/test`;
 const CHAT_URL = `${BRIDGE_BASE}/chat`;
+const CHAT_STREAM_URL = `${BRIDGE_BASE}/chat/stream`;
 const CHAT_COMMAND_URL = `${BRIDGE_BASE}/api/chat-command`;
 const CHAT_SCREEN_URL = `${BRIDGE_BASE}/api/chat-screen`;
 const WIRELESS_STATUS_URL = `${BRIDGE_BASE}/api/wireless`;
@@ -176,11 +191,13 @@ function openSettings() {
   fillSettingsForm();
   fillChatForm();
   overlay.hidden = false;
+  document.body.classList.add('settings-open');
   formFields.resolution.focus();
 }
 
 function closeSettings() {
   overlay.hidden = true;
+  document.body.classList.remove('settings-open');
 }
 
 // Windowed/letterboxed fullscreen for the phone picture only: the tool rail
@@ -356,7 +373,12 @@ function applyLanguage() {
     el.textContent = t(el.dataset.i18n);
   }
   for (const el of document.querySelectorAll('[data-i18n-aria]')) {
-    el.setAttribute('aria-label', t(el.dataset.i18nAria));
+    const label = t(el.dataset.i18nAria);
+    el.setAttribute('aria-label', label);
+    el.title = label;
+  }
+  for (const el of document.querySelectorAll('[data-i18n-title]')) {
+    el.title = t(el.dataset.i18nTitle);
   }
   for (const el of document.querySelectorAll('[data-i18n-placeholder]')) {
     el.setAttribute('placeholder', t(el.dataset.i18nPlaceholder));
@@ -1185,6 +1207,7 @@ function openWireless() {
   saveWirelessFormFromDom();
   setWirelessFeedback('');
   wirelessOverlay.hidden = false;
+  document.body.classList.add('wireless-open');
   wirelessLegacyReconciled = false;
   renderWirelessMode();
   if (currentWirelessMethod() === 'legacy') wirelessLegacyHost.focus();
@@ -1195,6 +1218,7 @@ function openWireless() {
 
 function closeWireless() {
   wirelessOverlay.hidden = true;
+  document.body.classList.remove('wireless-open');
   if (wirelessRefreshTimer !== null) {
     clearInterval(wirelessRefreshTimer);
     wirelessRefreshTimer = null;
@@ -1527,8 +1551,14 @@ async function pollScreenState() {
   }
 }
 
+// One timer for both 3s polls. Skipping work while the tab is hidden avoids
+// waking adb (and the model gate) for a page nobody is looking at.
+async function pollAll() {
+  if (document.hidden) return;
+  await Promise.all([pollScreenState(), refreshBridgeHealth()]);
+}
+
 pollScreenState();
-setInterval(pollScreenState, SCREEN_STATE_POLL_MS);
 
 function messageOf(value) {
   return value instanceof Error ? value.message : String(value ?? '');
@@ -1579,10 +1609,14 @@ const CHAT_MAX_BUBBLES = 100;
 const chatFab = document.getElementById('chat-fab');
 const chatPanel = document.getElementById('chat-panel');
 const chatMessagesEl = document.getElementById('chat-messages');
+const chatFontDecrease = document.getElementById('chat-font-decrease');
+const chatFontIncrease = document.getElementById('chat-font-increase');
+const chatResizeHandle = document.getElementById('chat-resize');
 const chatEmptyEl = document.getElementById('chat-empty');
 const chatStatusEl = document.getElementById('chat-status');
 const chatInput = document.getElementById('chat-input');
 const chatSendButton = document.getElementById('chat-send');
+const chatStopButton = document.getElementById('chat-stop');
 const chatSaveStatusEl = document.getElementById('chat-settings-status');
 const chatFormFields = {
   enabled: document.getElementById('set-chat-enabled'),
@@ -1598,16 +1632,173 @@ const chatFormFields = {
 // display-only and lives until reload, per the design doc.
 let chatConfig = null;
 let chatRunning = false;
+let chatStopped = false;
+let activeStreamController = null;
 let chatSaveStatus = { key: '', vars: {} };
+let chatFontScale = readChatFontScale(localStorage);
+
+function applyChatFontScale() {
+  chatMessagesEl.style.setProperty('--chat-message-scale', String(chatFontScale));
+  chatFontDecrease.disabled = chatFontScale <= CHAT_FONT_SCALE_MIN;
+  chatFontIncrease.disabled = chatFontScale >= CHAT_FONT_SCALE_MAX;
+}
+
+function applyChatSize() {
+  const size = readChatSize(localStorage);
+  if (!size) return;
+  chatPanel.style.width = `${size.width}px`;
+  chatPanel.style.height = `${size.height}px`;
+}
+
+function changeChatFontScale(delta) {
+  const next = Math.round((chatFontScale + delta) * 10) / 10;
+  chatFontScale = writeChatFontScale(localStorage, clampChatFontScale(next));
+  applyChatFontScale();
+}
+
+chatFontDecrease.addEventListener('click', () => changeChatFontScale(-CHAT_FONT_SCALE_STEP));
+chatFontIncrease.addEventListener('click', () => changeChatFontScale(CHAT_FONT_SCALE_STEP));
+applyChatFontScale();
+applyChatSize();
+
+const chatGate = document.getElementById('chat-gate-overlay');
+const chatGateMessage = document.getElementById('chat-gate-message');
+const chatGateInstall = document.getElementById('chat-gate-install');
+const chatGateSettings = document.getElementById('chat-gate-settings');
+const chatGateRetry = document.getElementById('chat-gate-retry');
+const chatImportSourcesEl = document.getElementById('chat-settings-import-sources');
+const chatImportStatusEl = document.getElementById('chat-settings-import-status');
+const chatImportButton = document.getElementById('chat-settings-import');
+const chatImportConfirm = document.getElementById('chat-settings-import-confirm');
+let importSources = [];
+let selectedImportSource = null;
+
+function showChatGate(message, { install = false, settings = false } = {}) {
+  chatGateMessage.textContent = message;
+  chatGateInstall.hidden = !install;
+  chatGateSettings.hidden = !settings;
+  chatGateRetry.hidden = false;
+  chatGate.hidden = false;
+}
+
+function closeChatGate() {
+  chatGate.hidden = true;
+}
+
+async function openChatPanel() {
+  if (!chatPanel.hidden) return;
+  chatPanel.hidden = false;
+  syncChatOpenClass();
+  setChatScreen('wake');
+  if (chatDocked) exitChatDock();
+  writeChatDock(localStorage, false);
+  const saved = readChatPosition(localStorage);
+  if (saved) applyChatPosition(saved);
+  setChatInputModes(chatInputModeTargets(true));
+  chatInput.focus();
+}
+
+async function runChatPreflight() {
+  showChatGate(t('chat.gate.checking'));
+  try {
+    const res = await fetch(CHAT_PREFLIGHT_URL);
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload.error ?? String(res.status));
+    if (!payload.ghost?.available) {
+      const message = payload.ghost?.needsUvInstall
+        ? t('chat.gate.ghostUv')
+        : `${t('chat.gate.ghostMissing')} ${payload.ghost?.reason ?? ''}`.trim();
+      showChatGate(message, { install: payload.ghost?.uvAvailable === true });
+      return;
+    }
+    if (!payload.model?.available) {
+      showChatGate(`${t('chat.gate.modelMissing')} ${payload.model?.reason ?? ''}`.trim(), { settings: true });
+      return;
+    }
+    closeChatGate();
+    await openChatPanel();
+  } catch (err) {
+    showChatGate(t('chat.gate.checkFailed', { error: messageOf(err) }));
+  }
+}
+
+async function installGhostAndContinue() {
+  showChatGate(t('chat.gate.installing'));
+  try {
+    const res = await fetch(CHAT_GHOST_INSTALL_URL, { method: 'POST' });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok || payload.ok !== true) throw new Error(payload.error ?? String(res.status));
+    await runChatPreflight();
+  } catch (err) {
+    showChatGate(t('chat.gate.installFailed', { error: messageOf(err) }), { install: true });
+  }
+}
+
+async function fetchImportSources() {
+  chatImportStatusEl.textContent = t('chat.settings.importing');
+  chatImportSourcesEl.replaceChildren();
+  chatImportConfirm.hidden = true;
+  importSources = [];
+  selectedImportSource = null;
+  try {
+    const res = await fetch(CHAT_IMPORT_SOURCES_URL);
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload.error ?? String(res.status));
+    importSources = (payload.sources ?? []).filter((source) => source.found);
+    if (!importSources.length) {
+      chatImportStatusEl.textContent = t('chat.settings.noSources');
+      return;
+    }
+    for (const source of importSources) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = source.label ?? source.id;
+      button.addEventListener('click', () => {
+        selectedImportSource = source.id;
+        chatImportConfirm.hidden = false;
+        chatImportStatusEl.textContent = source.label ?? source.id;
+      });
+      chatImportSourcesEl.appendChild(button);
+    }
+    selectedImportSource = importSources[0].id;
+    chatImportConfirm.hidden = false;
+    chatImportStatusEl.textContent = importSources[0].label ?? importSources[0].id;
+  } catch (err) {
+    chatImportStatusEl.textContent = t('chat.settings.importFailed', { error: messageOf(err) });
+  }
+}
+
+async function confirmChatImport() {
+  if (!selectedImportSource) return;
+  chatImportStatusEl.textContent = t('chat.settings.importing');
+  try {
+    const res = await fetch(CHAT_MODEL_IMPORT_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sourceId: selectedImportSource }),
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok || payload.ok !== true) throw new Error(payload.error ?? String(res.status));
+    const configRes = await fetch(CHAT_CONFIG_URL);
+    if (configRes.ok) chatConfig = await configRes.json();
+    fillChatForm();
+    applyChatVisibility();
+    const warning = payload.warnings?.length ? `（${payload.warnings.join('；')}）` : '';
+    chatImportStatusEl.textContent = t('chat.settings.imported', {
+      label: payload.label ?? payload.sourceId,
+      model: payload.patch?.model ?? '',
+      baseUrl: payload.patch?.baseUrl ?? '',
+      warning,
+    });
+  } catch (err) {
+    chatImportStatusEl.textContent = t('chat.settings.importFailed', { error: messageOf(err) });
+  }
+}
 
 function applyChatVisibility() {
-  // Icon hidden while disabled: no entry point means no accidental 503s.
-  const show = Boolean(chatConfig?.enabled);
-  chatFab.hidden = !show;
-  if (!show && !chatPanel.hidden) {
-    chatPanel.hidden = true;
-    setChatScreen('restore');
-  }
+  // The entry point is always visible. Preflight happens on click, so an
+  // unconfigured chat still has a path to settings.
+  chatFab.hidden = false;
   syncChatOpenClass();
 }
 
@@ -1623,8 +1814,9 @@ function updateChatLabels() {
 }
 
 function renderChatStatus() {
-  chatStatusEl.textContent = chatRunning ? t('chat.running') : '';
+  chatStatusEl.textContent = chatRunning ? t('chat.running') : (chatStopped ? t('chat.stopped') : '');
   chatSendButton.disabled = chatRunning;
+  chatStopButton.disabled = !chatRunning;
   chatInput.disabled = chatRunning;
 }
 
@@ -1685,40 +1877,163 @@ function chatErrorText(res, payload) {
   return t('chat.error.request', { status: res.status, error });
 }
 
+function appendTranscriptLine(transcript, kind, text = '') {
+  const line = document.createElement('div');
+  line.className = `chat-line chat-line--${kind}`;
+  line.textContent = text;
+  transcript.appendChild(line);
+  return line;
+}
+
+function appendTranscriptDelta(transcript, kind, delta) {
+  const lines = transcript.children;
+  const last = lines[lines.length - 1];
+  const line = last && last.className.includes(`chat-line--${kind}`)
+    ? last
+    : appendTranscriptLine(transcript, kind);
+  line.textContent += delta;
+  return line;
+}
+
+// Streaming emits many tiny deltas per second. Reading scrollHeight and writing
+// scrollTop on every one forces a synchronous layout; coalesce into one frame.
+let chatScrollRaf = 0;
+function scheduleChatScroll() {
+  if (chatScrollRaf) return;
+  chatScrollRaf = requestAnimationFrame(() => {
+    chatScrollRaf = 0;
+    chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+  });
+}
+
+function makeStreamingBubble() {
+  const bubble = document.createElement('div');
+  bubble.className = 'chat-msg chat-msg--assistant';
+
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'chat-thinking-toggle';
+  toggle.textContent = t('chat.thinking', { count: 0 });
+  toggle.addEventListener('click', () => {
+    bubble.classList.toggle('chat-collapsed');
+  });
+
+  const transcript = document.createElement('div');
+  transcript.className = 'chat-transcript';
+
+  bubble.append(toggle, transcript);
+  return { bubble, transcript, toggle };
+}
+
+async function readEventStream(response, onEvent) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let end;
+    while ((end = buffer.indexOf('\n\n')) >= 0) {
+      const block = buffer.slice(0, end).replace(/\r/g, '');
+      buffer = buffer.slice(end + 2);
+      let type = 'message';
+      let data = '';
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) type = line.slice(6).trim();
+        else if (line.startsWith('data:')) data += line.slice(5).trim();
+      }
+      if (!data) continue;
+      let payload;
+      try {
+        payload = JSON.parse(data);
+      } catch {
+        continue;
+      }
+      onEvent({ ...payload, type: payload.type ?? type });
+    }
+  }
+}
+
 async function sendChatMessage() {
   const message = chatInput.value.trim();
   if (!message || chatRunning) return;
   chatInput.value = '';
   hideSuggestions();
   addChatBubble('user', message);
+  const stream = makeStreamingBubble();
+  chatMessagesEl.appendChild(stream.bubble);
+  syncChatEmpty();
   chatRunning = true;
+  chatStopped = false;
+  activeStreamController = new AbortController();
   renderChatStatus();
+  let reasoningLength = 0;
+  let hasDetail = false;
   try {
     // lang carries the UI language so the backend answers in kind.
-    const res = await fetch(CHAT_URL, {
+    const res = await fetch(CHAT_STREAM_URL, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ message, lang }),
+      signal: activeStreamController.signal,
     });
-    const payload = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      addChatBubble('error', chatErrorText(res, payload));
-    } else {
-      // runAgentTurn always answers with a non-empty string; anything else
-      // means the backend is not what we expect.
-      const reply = typeof payload.reply === 'string' && payload.reply !== ''
-        ? payload.reply
-        : t('chat.error.unavailable');
-      addChatBubble('assistant', reply, payload.steps);
+    if (!res.ok || !res.body) {
+      const payload = await res.json().catch(() => ({}));
+      appendTranscriptLine(stream.transcript, 'reply', chatErrorText(res, payload));
+      return;
     }
+    await readEventStream(res, (event) => {
+      if (event.type === 'reasoning' && typeof event.delta === 'string') {
+        chatPanel.classList.add('chat-working');
+        reasoningLength += event.delta.length;
+        appendTranscriptDelta(stream.transcript, 'reasoning', event.delta);
+        stream.toggle.textContent = t('chat.thinking', { count: reasoningLength });
+        hasDetail = true;
+      } else if (event.type === 'tool') {
+        appendTranscriptLine(stream.transcript, 'tool', t('chat.toolCalled', {
+          name: event.name,
+          args: JSON.stringify(event.args ?? {}),
+        }));
+        hasDetail = true;
+      } else if (event.type === 'tool_result') {
+        appendTranscriptLine(stream.transcript, 'tool', t('chat.toolResult', {
+          name: event.name,
+          summary: event.summary ?? '',
+        }));
+        hasDetail = true;
+      } else if (event.type === 'content' && typeof event.delta === 'string') {
+        appendTranscriptDelta(stream.transcript, 'reply', event.delta);
+      } else if (event.type === 'done') {
+        chatPanel.classList.remove('chat-working');
+      } else if (event.type === 'error') {
+        chatPanel.classList.remove('chat-working');
+        appendTranscriptLine(stream.transcript, 'reply', t('chat.error.request', {
+          status: '',
+          error: event.message ?? '',
+        }));
+      }
+      scheduleChatScroll();
+    });
+    if (!hasDetail) stream.toggle.hidden = true;
   } catch (err) {
-    addChatBubble('error', t('chat.error.network', { error: messageOf(err) }));
+    if (!activeStreamController.signal.aborted) {
+      appendTranscriptLine(stream.transcript, 'reply', t('chat.error.network', { error: messageOf(err) }));
+    }
   } finally {
+    chatPanel.classList.remove('chat-working');
     chatRunning = false;
+    activeStreamController = null;
     renderChatStatus();
     chatInput.focus();
   }
 }
+
+chatStopButton.addEventListener('click', () => {
+  if (!chatRunning || !activeStreamController) return;
+  chatStopped = true;
+  activeStreamController.abort();
+});
 
 // Quick commands: typing "/" shows preset commands with hints; picking one
 // calls the backend command endpoint (tool runs directly, no model call).
@@ -2018,6 +2333,48 @@ function endChatDrag(event) {
 chatHead.addEventListener('pointerup', endChatDrag);
 chatHead.addEventListener('pointercancel', endChatDrag);
 
+let chatResizeDrag = null;
+
+chatResizeHandle.addEventListener('pointerdown', (event) => {
+  if (chatDocked || event.button !== 0) return;
+  const rect = chatPanel.getBoundingClientRect();
+  chatPanel.style.left = `${rect.left}px`;
+  chatPanel.style.top = `${rect.top}px`;
+  chatPanel.style.right = 'auto';
+  chatPanel.style.bottom = 'auto';
+  chatResizeDrag = {
+    id: event.pointerId,
+    pointerX: event.clientX,
+    pointerY: event.clientY,
+    width: rect.width,
+    height: rect.height,
+  };
+  chatResizeHandle.setPointerCapture(event.pointerId);
+  event.preventDefault();
+});
+
+chatResizeHandle.addEventListener('pointermove', (event) => {
+  if (!chatResizeDrag || event.pointerId !== chatResizeDrag.id) return;
+  const size = clampChatSize(
+    chatResizeDrag.width + event.clientX - chatResizeDrag.pointerX,
+    chatResizeDrag.height + event.clientY - chatResizeDrag.pointerY,
+  );
+  chatPanel.style.width = `${size.width}px`;
+  chatPanel.style.height = `${size.height}px`;
+});
+
+function endChatResize(event) {
+  if (!chatResizeDrag || event.pointerId !== chatResizeDrag.id) return;
+  chatResizeDrag = null;
+  writeChatSize(localStorage, {
+    width: Number.parseFloat(chatPanel.style.width),
+    height: Number.parseFloat(chatPanel.style.height),
+  });
+}
+
+chatResizeHandle.addEventListener('pointerup', endChatResize);
+chatResizeHandle.addEventListener('pointercancel', endChatResize);
+
 // Splitter drag: moving it changes the stream column width; the chat column
 // takes the rest. The ratio is saved on release so it survives reloads.
 let splitDrag = null;
@@ -2062,23 +2419,22 @@ window.addEventListener('resize', () => {
   if (saved && !chatPanel.hidden) applyChatPosition(saved);
 });
 
-chatFab.addEventListener('click', () => {
-  if (chatPanel.hidden) {
-    chatPanel.hidden = false;
-    syncChatOpenClass();
-    setChatScreen('wake');
-    // Every open starts floating: clear any persisted dock preference and
-    // restore the saved drag position instead of re-entering side-by-side.
-    if (chatDocked) exitChatDock();
-    writeChatDock(localStorage, false);
-    const saved = readChatPosition(localStorage);
-    if (saved) applyChatPosition(saved);
-    setChatInputModes(chatInputModeTargets(true));
-    chatInput.focus();
-  } else {
+chatFab.addEventListener('click', async () => {
+  if (!chatPanel.hidden) {
     closeChat();
+    return;
   }
+  await runChatPreflight();
 });
+document.getElementById('chat-gate-close').addEventListener('click', closeChatGate);
+chatGateRetry.addEventListener('click', () => runChatPreflight());
+chatGateInstall.addEventListener('click', () => installGhostAndContinue());
+chatGateSettings.addEventListener('click', () => {
+  closeChatGate();
+  openSettings();
+});
+chatImportButton.addEventListener('click', () => fetchImportSources());
+chatImportConfirm.addEventListener('click', () => confirmChatImport());
 document.getElementById('chat-close').addEventListener('click', closeChat);
 document.getElementById('chat-clear').addEventListener('click', () => {
   for (const el of chatMessagesEl.querySelectorAll('.chat-msg')) el.remove();
@@ -2110,7 +2466,6 @@ function fillChatForm() {
 
 async function saveChatSettings() {
   const patch = {
-    enabled: chatFormFields.enabled.checked,
     baseUrl: chatFormFields.baseUrl.value.trim(),
     model: chatFormFields.model.value.trim(),
     screenshot: chatFormFields.screenshot.checked,
@@ -2122,6 +2477,32 @@ async function saveChatSettings() {
   const maxSteps = Number.parseInt(chatFormFields.maxSteps.value, 10);
   if (Number.isFinite(maxSteps)) patch.maxSteps = Math.min(100, Math.max(1, maxSteps));
   if (chatFormFields.apiKey.value !== '') patch.apiKey = chatFormFields.apiKey.value;
+
+  chatSaveStatus = { key: 'chat.settings.testing', vars: {} };
+  renderChatSaveStatus();
+  let testResult;
+  try {
+    const res = await fetch(CHAT_MODEL_TEST_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: patch.baseUrl,
+        model: patch.model,
+        apiKey: chatFormFields.apiKey.value,
+      }),
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload.error ?? String(res.status));
+    testResult = payload;
+  } catch (err) {
+    chatSaveStatus = { key: 'chat.settings.testFailed', vars: { reason: messageOf(err) } };
+    renderChatSaveStatus();
+    return;
+  }
+
+  // Only a passing live probe may enable chat. A failed probe keeps it off,
+  // even when the checkbox was ticked.
+  patch.enabled = testResult.ok === true;
   try {
     const res = await fetch(CHAT_CONFIG_URL, {
       method: 'POST',
@@ -2135,7 +2516,9 @@ async function saveChatSettings() {
     chatConfig = await res.json();
     applyChatVisibility();
     fillChatForm();
-    chatSaveStatus = { key: 'chat.settings.saved', vars: {} };
+    chatSaveStatus = testResult.ok === true
+      ? { key: 'chat.settings.tested', vars: {} }
+      : { key: 'chat.settings.testFailed', vars: { reason: testResult.reason ?? '' } };
   } catch (err) {
     chatSaveStatus = { key: 'chat.settings.saveFailed', vars: { error: messageOf(err) } };
   }
@@ -2259,6 +2642,11 @@ document.addEventListener('visibilitychange', () => {
 
 applyLanguage();
 
+async function pollDevices() {
+  if (document.hidden) return;
+  await refreshDevices();
+}
+
 async function boot() {
   if (!isUsableContext(location.protocol, location.hostname)) {
     setStatus('status.insecure');
@@ -2273,7 +2661,7 @@ async function boot() {
   // polls share DEVICE_ID, so only one of them can restart the stream.
   await refreshBridgeHealth({ restartOnChange: false });
   await refreshDevices();
-  setInterval(refreshDevices, DEVICE_POLL_MS);
+  setInterval(pollDevices, DEVICE_POLL_MS);
   // refreshDevices schedules its own guarded start when it picks a device.
   // Fall back to a direct start only when no start was scheduled.
   if (!startTimer && DEVICE_ID) {
@@ -2286,9 +2674,7 @@ async function boot() {
   }
 }
 
-setInterval(() => {
-  refreshBridgeHealth();
-}, SCREEN_STATE_POLL_MS);
+setInterval(pollAll, SCREEN_STATE_POLL_MS);
 
 // If the tab closes while chat is open, restore the phone's screen timeout.
 window.addEventListener('pagehide', () => {

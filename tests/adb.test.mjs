@@ -15,6 +15,8 @@ const {
   bundledAdbPath,
   isMissingAdbError,
   resolveAdbCommand,
+  ADB_TIMEOUT_MS,
+  ADB_MAX_BUFFER,
 } = adbModule;
 
 const devicesText = `List of devices attached
@@ -69,6 +71,11 @@ test('isMissingAdbError only matches execFile ENOENT', () => {
   assert.equal(isMissingAdbError(undefined), false);
 });
 
+test('adb calls are bounded by a timeout and maxBuffer', () => {
+  assert.equal(ADB_TIMEOUT_MS, 5_000);
+  assert.equal(ADB_MAX_BUFFER, 8 * 1024 * 1024);
+});
+
 const listedText = `List of devices attached
 2FD0221C09004177       device usb:1-5 product:NOH-AN01 model:NOH_AN01 device:HWNOA transport_id:1
 192.168.3.123:5555     device product:NOH-AN01 model:NOH_AN01 transport_id:2
@@ -114,6 +121,14 @@ test('listDevices returns an empty list when adb is missing', async () => {
     throw Object.assign(new Error('spawn adb ENOENT'), { code: 'ENOENT' });
   });
   assert.deepEqual(await adb.listDevices(), []);
+});
+
+test('shell forwards a per-call serial and arguments to adb', async () => {
+  const calls = [];
+  const adb = createAdb(async (args) => { calls.push(args); return 'file contents\n'; });
+  const out = await adb.shell(['run-as', 'com.termux', 'cat', '/data/x'], 'SERIAL-Z');
+  assert.equal(out, 'file contents\n');
+  assert.deepEqual(calls[0], ['-s', 'SERIAL-Z', 'shell', 'run-as', 'com.termux', 'cat', '/data/x']);
 });
 
 test('listDevices asks adb for the long format', async () => {

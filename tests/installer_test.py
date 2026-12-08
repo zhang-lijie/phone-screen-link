@@ -51,7 +51,7 @@ class DetectTest(unittest.TestCase):
         self.assertEqual(result["adb"]["path"], str(adb))
 
     def test_detect_rejects_unsupported_platform(self):
-        result = srv.detect_environment(path="/usr/bin", platform_name="darwin", project_root="/x")
+        result = srv.detect_environment(path="/usr/bin", platform_name="darwin", project_root="/x", machine="x86_64")
         self.assertFalse(result["supported"])
         self.assertIn("Linux", result["reason"])
 
@@ -61,7 +61,7 @@ class DetectTest(unittest.TestCase):
                 p = Path(d) / name
                 p.write_text("#!/bin/sh\n")
                 p.chmod(0o755)
-            result = srv.detect_environment(path=d, platform_name="linux", project_root=d)
+            result = srv.detect_environment(path=d, platform_name="linux", project_root=d, machine="x86_64")
         self.assertEqual(result["git"]["status"], "ok")
         self.assertEqual(result["uvx"]["status"], "ok")
         self.assertTrue(result["supported"])
@@ -75,6 +75,61 @@ class LogBufferTest(unittest.TestCase):
         logs = srv.read_log_buffer()
         self.assertEqual(len(logs), 200)
         self.assertEqual(logs[-1], "line 299")
+
+
+class SerialSafetyTest(unittest.TestCase):
+    def test_make_start_script_rejects_shell_metacharacters(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                srv.make_start_script(Path(d), 'x"; touch /tmp/pwned #')
+
+    def test_write_installer_config_does_not_persist_unsafe_serial(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            srv.write_installer_config(root, '$(touch /tmp/pwned)')
+            config = srv.write_installer_config(root, '')
+            self.assertEqual(config.get('serial', ''), '')
+
+    def test_valid_serials_are_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            srv.write_installer_config(root, '192.168.3.123:5555')
+            self.assertEqual(srv.write_installer_config(root, '')['serial'], '192.168.3.123:5555')
+
+
+class ReleaseIntegrityTest(unittest.TestCase):
+    def test_install_sh_rejects_a_tarball_with_wrong_checksum(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as d:
+            archive = Path(d) / "pkg.tar.gz"
+            payload = Path(d) / "phone-screen-link-1.3.0" / "installer"
+            payload.mkdir(parents=True)
+            (payload / "server.py").write_text("")
+            import tarfile
+            with tarfile.open(archive, "w:gz") as tf:
+                tf.add(payload.parent, arcname="phone-screen-link-1.3.0")
+            env = os.environ.copy()
+            env["HOME"] = d
+            env["PHONE_SCREEN_LINK_RELEASE_URL"] = archive.as_uri()
+            env["PHONE_SCREEN_LINK_RELEASE_SHA256"] = "0" * 64
+            # Run a copy outside the project root: otherwise Mode 1 detects
+            # installer/server.py and launches the wizard instead of downloading.
+            script = Path(d) / "install.sh"
+            script.write_bytes((root / "install.sh").read_bytes())
+            proc = subprocess.run(["bash", str(script)],
+                                  capture_output=True, text=True, errors="replace",
+                                  env=env, cwd=d, timeout=20)
+            out = proc.stdout + proc.stderr
+            self.assertNotEqual(proc.returncode, 0, out)
+            self.assertIn("校验", out)
+            self.assertFalse((Path(d) / ".local/share/phone-screen-link/installer/server.py").exists())
+
+    def test_install_sh_pins_release_version_and_checksum(self):
+        root = Path(__file__).resolve().parents[1]
+        text = (root / "install.sh").read_text()
+        self.assertIn('RELEASE_VERSION="1.3.0"', text)
+        self.assertIn("ab418f44dc4c97bc045272d3c95ec408fcf8dc03658bbe12694532300c3d582a", text)
+        self.assertIn('[ -n "$SRC" ]', text)
 
 
 if __name__ == "__main__":

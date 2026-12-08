@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runAgentTurn } from '../server/chat-agent.mjs';
+import { runAgentTurn, runAgentTurnStream } from '../server/chat-agent.mjs';
 
 const TAP_SCHEMA = {
   type: 'object',
@@ -56,6 +56,154 @@ function makeConfig(overrides = {}) {
     ...overrides,
   };
 }
+
+test('agent stream: emits reasoning, tool detail, tool result and reply in order', async () => {
+  const events = [];
+  const deps = fakeDeps({
+    responses: [],
+    toolResults: { tap: { content: [{ type: 'text', text: 'tapped ok' }] } },
+  });
+  let call = 0;
+  deps.streamCompletion = async (params) => {
+    call += 1;
+    if (call === 1) {
+      params.onEvent({ type: 'reasoning', delta: '先点击' });
+      params.onEvent({ type: 'done', toolCalls: [{ id: 'c1', name: 'tap', arguments: { x: 1, y: 2 } }] });
+      return;
+    }
+    params.onEvent({ type: 'reasoning', delta: '已完成' });
+    params.onEvent({ type: 'content', delta: '点好了' });
+    params.onEvent({ type: 'done', toolCalls: [] });
+  };
+
+  await runAgentTurnStream({
+    config: makeConfig(),
+    ghost: {},
+    userText: 'tap',
+    lang: 'zh',
+    onEvent: (event) => events.push(event),
+    deps,
+  });
+
+  assert.deepEqual(events, [
+    { type: 'reasoning', delta: '先点击' },
+    { type: 'tool', name: 'tap', args: { x: 1, y: 2 } },
+    { type: 'tool_result', name: 'tap', ok: true, summary: 'tapped ok' },
+    { type: 'reasoning', delta: '已完成' },
+    { type: 'content', delta: '点好了' },
+    { type: 'done' },
+  ]);
+});
+
+test('agent loop: screenshots from earlier steps are dropped instead of re-sent', async () => {
+  const deps = fakeDeps({
+    responses: [
+      { content: null, toolCalls: [{ id: 's1', name: 'screenshot', arguments: {} }] },
+      { content: null, toolCalls: [{ id: 's2', name: 'screenshot', arguments: {} }] },
+      { content: null, toolCalls: [{ id: 's3', name: 'screenshot', arguments: {} }] },
+      { content: 'done', toolCalls: [] },
+    ],
+    toolResults: {
+      screenshot: { content: [{ type: 'image', data: 'aW1hZ2VieXRlcw==', mimeType: 'image/png' }] },
+    },
+  });
+
+  await runAgentTurn({ config: makeConfig(), userText: 'look', lang: 'en', deps });
+
+  const lastMessages = deps.chatCalls.at(-1).messages;
+  const vision = lastMessages.filter(
+    (m) => Array.isArray(m.content) && m.content.some((p) => p?.type === 'image_url'),
+  );
+  assert.equal(vision.length, 2, 'only the two most recent screenshots stay in the payload');
+  assert.equal(
+    lastMessages.filter((m) => m.content === '[older screenshot omitted]').length,
+    1,
+    'the oldest screenshot becomes a text placeholder',
+  );
+});
+
+test('agent stream: a locked phone never reaches the model', async () => {
+  const events = [];
+  const deps = fakeDeps({ locked: true });
+  deps.streamCompletion = async () => { throw new Error('must not be called'); };
+
+  await runAgentTurnStream({
+    config: makeConfig(),
+    ghost: {},
+    userText: 'hi',
+    lang: 'zh',
+    onEvent: (event) => events.push(event),
+    deps,
+  });
+
+  assert.equal(events.at(-1).type, 'done');
+  assert.match(events.map((e) => e.delta ?? '').join(''), /锁定/);
+  assert.equal(deps.chatCalls.length, 0);
+});
+
+test('agent stream: a stalled model is bounded by the per-request timeout', async () => {
+  const events = [];
+  const deps = fakeDeps();
+  deps.streamCompletion = (params) => new Promise((resolve, reject) => {
+    // Simulate a stream that ignores the abort signal: only the JS-side race
+    // can stop it.
+    params.onEvent({ type: 'content', delta: 'partial' });
+    setTimeout(() => reject(new Error('late failure')), 5_000);
+  });
+
+  await assert.rejects(
+    runAgentTurnStream({
+      config: makeConfig(),
+      ghost: {},
+      userText: 'hi',
+      lang: 'zh',
+      onEvent: (event) => events.push(event),
+      deps: { ...deps, timeoutMs: 100 },
+    }),
+    /timed out after 100ms/,
+  );
+  assert.equal(events.some((event) => event.type === 'done'), false);
+});
+
+test('agent stream: the caller signal (client disconnect) reaches the model request', async () => {
+  const deps = fakeDeps();
+  const controller = new AbortController();
+  let seenSignal;
+  deps.streamCompletion = async (params) => {
+    seenSignal = params.signal;
+    controller.abort();
+    params.onEvent({ type: 'done', toolCalls: [] });
+  };
+
+  await runAgentTurnStream({
+    config: makeConfig(),
+    ghost: {},
+    userText: 'hi',
+    lang: 'zh',
+    deps: { ...deps, signal: controller.signal },
+  });
+  assert.equal(seenSignal.aborted, true);
+});
+
+test('agent stream: disallowed tools are refused before execution', async () => {
+  const events = [];
+  const deps = fakeDeps();
+  deps.streamCompletion = async (params) => {
+    params.onEvent({ type: 'done', toolCalls: [{ id: 'c1', name: 'shell', arguments: { cmd: 'rm' } }] });
+  };
+
+  await runAgentTurnStream({
+    config: makeConfig(),
+    ghost: {},
+    userText: 'do it',
+    lang: 'zh',
+    onEvent: (event) => events.push(event),
+    deps,
+  });
+
+  assert.deepEqual(deps.ghostCalls, []);
+  assert.equal(events.find((event) => event.type === 'tool_result')?.ok, false);
+});
 
 test('agent loop: lock authorization and tool injection stay pinned to the serial captured for the turn', async () => {
   let serial = 'USB-TURN';

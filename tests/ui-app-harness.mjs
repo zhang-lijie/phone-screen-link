@@ -115,8 +115,10 @@ class Element {
     return null;
   }
 
-  querySelectorAll() {
-    return [];
+  querySelectorAll(selector) {
+    const className = /^\.([\w-]+)$/.exec(selector ?? '')?.[1];
+    if (!className) return [];
+    return this.children.filter((child) => child.classList.contains(className));
   }
 
   appendChild(child) {
@@ -202,7 +204,11 @@ export async function loadWirelessApp({
     fullscreenElement: null,
     listeners: new Map(),
     getElementById(id) { return this.elements.get(id) ?? null; },
-    querySelectorAll() { return []; },
+    querySelectorAll(selector) {
+      const attribute = /^\[([\w-]+)\]$/.exec(selector ?? '')?.[1];
+      if (!attribute) return [];
+      return [...this.elements.values()].filter((el) => el.attributes.has(attribute));
+    },
     createElement(tagName) { return new Element(tagName, this); },
     createTreeWalker() { return { nextNode: () => false }; },
     addEventListener(type, listener) {
@@ -244,6 +250,7 @@ export async function loadWirelessApp({
   document.getElementById('chat-panel').classChildren.set('chat-head', chatHead);
 
   const requests = [];
+  const rafCallbacks = [];
   const defaultFetch = async (url, options = {}) => {
     requests.push({ url, options });
     if (url.endsWith('/api/chat-config')) return response(200, { enabled: false });
@@ -265,6 +272,10 @@ export async function loadWirelessApp({
     ...keys,
     ...chatCommands,
     console,
+    TextDecoder,
+    TextEncoder,
+    AbortController,
+    AbortSignal,
     document,
     navigator: { language: 'en-US' },
     localStorage: storage,
@@ -281,6 +292,8 @@ export async function loadWirelessApp({
     clearInterval: () => {},
     setTimeout: () => 1,
     clearTimeout: () => {},
+    requestAnimationFrame: (cb) => { rafCallbacks.push(cb); return rafCallbacks.length; },
+    cancelAnimationFrame: () => {},
   });
   context.window = context;
   context.addEventListener = (type, listener) => document.addEventListener(type, listener);
@@ -291,9 +304,13 @@ export async function loadWirelessApp({
   const source = `${stripImports(app)}\nglobalThis.__wirelessTest = {
     openWireless,
     closeWireless,
+    openSettings,
+    closeSettings,
     autoFetchWireless,
     refreshWirelessStatus,
     applyWirelessStatus,
+    pollAll,
+    pollDevices,
     readWirelessForm,
     fields: wirelessFields,
     form: wirelessForm,
@@ -306,10 +323,17 @@ export async function loadWirelessApp({
     setLanguage: (lang) => { settings.language = lang; applyLanguage(); },
     getDeviceId: () => DEVICE_ID,
     getRestartGeneration: () => generation,
+    scheduleChatScroll,
   };`;
   vm.runInContext(source, context, { filename: 'web/app.js' });
   await flush();
   const api = context.__wirelessTest;
+  api.flushFrames = () => {
+    const queued = rafCallbacks.splice(0);
+    for (const cb of queued) cb();
+    return queued.length;
+  };
+  api.pendingFrames = () => rafCallbacks.length;
   api.readWirelessForm = () => Object.fromEntries(
     keys.WIRELESS_PAIRING_FIELDS.map((field) => [field, api.fields[field].value]),
   );

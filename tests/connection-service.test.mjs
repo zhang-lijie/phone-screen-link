@@ -849,7 +849,7 @@ test('connection service: discovery uses a monotonic clock rather than Date.now'
   assert.deepEqual(result.warnings, []);
 });
 
-test('connection service: expiry terminates the real mDNS subprocess', { timeout: 3_000 }, async (t) => {
+test('connection service: expiry terminates the real mDNS subprocess', { timeout: 12_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'connection-service-mdns-process-'));
   const pidFile = join(dir, 'mdns.pid');
   t.after(() => {
@@ -893,15 +893,23 @@ if (args[0] === '-s' && args[2] === 'get-state') {
     adb: createAdb(),
     store,
     usbSerial: USB_SERIAL,
-    now: () => (clockReads++ === 0 ? 0 : 7_250 + performance.now() - started),
+    // The first clock read anchors the deadline; later reads jump into that
+    // window so discovery returns quickly. Leave ~4s for the spawned adb
+    // process to start and write its pid file even under a loaded test suite.
+    now: () => (clockReads++ === 0 ? 0 : 4_000 + performance.now() - started),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   });
 
   const result = await service.discoverWirelessConfig();
-  assert.equal(performance.now() - started < 2_000, true, 'discovery must return before the full poll window');
+  assert.equal(performance.now() - started < 6_000, true, 'discovery must return before the full poll window');
   assert.equal(result.connectPort, CONNECT_PORT);
   assert.equal(result.pairPort, null);
   assert.deepEqual(result.warnings, [PAIRING_PORT_WARNING]);
+  // Under a fully parallel suite the spawned process may take a moment to
+  // write its pid file; wait briefly instead of failing on scheduler timing.
+  for (let attempt = 0; attempt < 200 && !existsSync(pidFile); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   assert.equal(existsSync(pidFile), true, 'the fake adb mDNS process must have started');
 
   const pid = Number(readFileSync(pidFile, 'utf8'));

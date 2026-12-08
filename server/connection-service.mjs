@@ -2,6 +2,7 @@ import { performance } from 'node:perf_hooks';
 import { isMissingAdbError } from './adb.mjs';
 import { isWirelessSerial } from './connection-config.mjs';
 import { WIRELESS_AUTO_WARNING_CODES } from '../shared/keys.mjs';
+import { normalizeHost, normalizePort, redactedError } from '../shared/validation.mjs';
 import { chooseDevice } from '../shared/device-selection.mjs';
 
 const MDNS_POLL_INTERVAL_MS = 500;
@@ -45,42 +46,6 @@ function matchingPort(services, service, host) {
 function endpointPort(address) {
   const match = /:(\d+)$/.exec(String(address ?? '').trim());
   return match ? Number(match[1]) : null;
-}
-
-function normalizeHost(value, field) {
-  const host = typeof value === 'string' ? value.trim() : '';
-  let valid;
-  if (/^[\d.]+$/.test(host)) {
-    const parts = host.split('.');
-    valid = parts.length === 4 && parts.every((part) => (
-      /^\d{1,3}$/.test(part) && Number(part) <= 255
-    ));
-  } else {
-    valid = host.length <= 253 && host.split('.').every((label) => (
-      label.length >= 1
-      && label.length <= 63
-      && /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label)
-    ));
-  }
-  if (!valid) throw new Error(`${field} must be a valid IPv4 address or hostname`);
-  return host;
-}
-
-function normalizePort(value, field) {
-  const text = typeof value === 'string' ? value.trim() : value;
-  const port = typeof text === 'number' ? text : (
-    typeof text === 'string' && /^\d+$/.test(text) ? Number(text) : NaN
-  );
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`${field} must be an integer between 1 and 65535`);
-  }
-  return port;
-}
-
-function redactedError(err, pairingCode) {
-  const detail = err instanceof Error ? err.message : String(err ?? 'wireless connection failed');
-  const redacted = detail.split(pairingCode).join('[redacted]');
-  return new Error(redacted || 'wireless connection failed');
 }
 
 export function createConnectionService({

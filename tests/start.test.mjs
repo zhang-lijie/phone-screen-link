@@ -4,7 +4,12 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { DEFAULT_USB_SERIAL } from '../server/adb.mjs';
-import { ADB_MISSING_HINT, buildPlan, copyWeb, engineEnv, main } from '../scripts/start.mjs';
+import { ADB_MISSING_HINT, buildPlan, copyWeb, engineEnv, GHOST_START_TIMEOUT_MS, main } from '../scripts/start.mjs';
+
+test('ghost startup allows a first-run uvx download but stays bounded', () => {
+  assert.ok(GHOST_START_TIMEOUT_MS >= 120_000, 'first-run uvx download needs more than 25s');
+  assert.ok(GHOST_START_TIMEOUT_MS <= 180_000, 'startup must not hang indefinitely');
+});
 
 test('plan configures the connection before copying and starting the engine', () => {
   const plan = buildPlan({ engineDir: '/x/engine', webDir: '/x/web' });
@@ -462,6 +467,54 @@ test('main wires the chat config store and ghost agent into the bridge, ghost be
   assert.ok(calls.order.indexOf('ghostStop') < calls.order.indexOf('kill'));
 });
 
+test('main wires a streaming chat runner into the bridge', async () => {
+  const { deps, calls } = fakeRuntime();
+  await main(deps);
+  assert.equal(typeof calls.bridgeOptions.chat.runStream, 'function');
+  const events = [];
+  await calls.bridgeOptions.chat.runStream(
+    'hi',
+    'zh',
+    { enabled: true, baseUrl: 'http://x/v1', model: 'm', maxSteps: 2, apiKey: '' },
+    (event) => events.push(event),
+  );
+  assert.equal(events.at(-1).type, 'done');
+});
+
+test('main exposes a runtime ghost reconnect after a failed boot', async () => {
+  const { deps, calls } = fakeRuntime();
+  const originalCreateGhost = deps.createGhostClient;
+  let created = 0;
+  deps.createGhostClient = (options) => {
+    created += 1;
+    if (created === 1) {
+      return {
+        setSerial: () => {},
+        start: async () => { throw new Error('ghost not installed'); },
+        stop: async () => {},
+        listTools: async () => [],
+        callTool: async () => ({ content: [] }),
+      };
+    }
+    return originalCreateGhost(options);
+  };
+
+  await main(deps);
+
+  const bridgeChat = calls.bridgeOptions.chat;
+  assert.equal(bridgeChat.isAvailable(), false);
+  assert.equal(typeof calls.bridgeOptions.chatRuntime.ensure, 'function');
+
+  await calls.bridgeOptions.chatRuntime.ensure();
+
+  assert.equal(created, 2);
+  assert.equal(bridgeChat.isAvailable(), true);
+  assert.equal(calls.ghostStart, 1);
+
+  await calls.bridgeOptions.chatRuntime.ensure();
+  assert.equal(created, 2);
+});
+
 test('main injects a connection service backed by the active adb client and connection store', async () => {
   const { deps, calls, handlers, adbClient, connectionStore } = fakeRuntime();
 
@@ -554,7 +607,7 @@ test('a hanging ghost start is bounded: startup completes with chat disabled', a
 
   assert.equal(calls.ghostStart, 1);
   assert.equal(calls.bridgeStart, 1);
-  assert.equal(calls.bridgeOptions.chat, undefined);
+  assert.equal(calls.bridgeOptions.chat.isAvailable(), false);
   assert.equal(calls.bridgeOptions.chatConfig, chatConfig);
   assert.equal(calls.ghostStop, 1); // defensive release of the partial start
 
@@ -599,7 +652,7 @@ test('a ghost that fails to start leaves the bridge and buttons running without 
 
   assert.equal(calls.bridgeStart, 1);
   assert.equal(calls.ghostStop, 1); // defensive release of the partial start
-  assert.equal(calls.bridgeOptions.chat, undefined);
+  assert.equal(calls.bridgeOptions.chat.isAvailable(), false);
   assert.equal(calls.bridgeOptions.chatConfig, chatConfig);
 
   await handlers.get('SIGINT')();

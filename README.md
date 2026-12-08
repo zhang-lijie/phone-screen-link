@@ -17,6 +17,10 @@ cd phone-screen-link-1.3.0 && ./install.sh
 
 安装目录固定为 `~/.local/share/phone-screen-link`；重复运行只启动向导，不覆盖你的配置。首次安装需联网拉取引擎（GPL-3.0，见下方声明）。**支持 Linux x64 与 macOS arm64（Apple Silicon）**；Intel Mac（x64）不支持（上游缺少 node-pty 的 darwin-x64 预编译），Windows 不支持。macOS 为本次新增支持，尚无实机验证结果；若安装失败请把报错反馈给项目。手动安装方式见[快速开始](#快速开始)。
 
+一键下载的安装包会先校验 SHA256（校验值与版本固定在 `install.sh` 的 `RELEASE_VERSION` / `RELEASE_SHA256`），校验失败不会解压或覆盖已有安装。发布新版本时必须同步更新这两个值。
+
+页面只加载本机资源：CSP 限制脚本/样式/图片为 `self`，并把控制桥的 `127.0.0.1:8100` / `localhost:8100` 加入 `connect-src`；引擎通过内联 `style` 属性控制画面层，因此 `style-src` 保留了 `unsafe-inline`。
+
 ---
 
 把一台华为 Mate 40 Pro 的**整台屏幕**投到本机浏览器，并在网页上反向控制手机。
@@ -246,7 +250,7 @@ uvx --from ghost-in-the-droid android-agent-mcp
   单次聊天会在开始时捕获序列号，锁屏检查与本次所有工具调用都固定到该设备，避免切换过程中检查了 A 手机却操作 B 手机。
 
 `npm run setup` 会顺带探测 `uvx`/`uv`，缺失时只打印安装提示、**不阻断**引擎构建；
-`npm start` 时若 ghost 起不来（或 **25 秒**内没起来，例如 `uvx` 卡在下载），会打印
+`npm start` 时若 ghost 起不来（或 **120 秒**内没起来，例如 `uvx` 首次下载依赖较慢），会打印
 `ghost MCP server failed to start; chat disabled`，投屏、按钮和 `/keyevent` 照常工作，只是 `/chat` 返回 503；
 ghost 连接失败时其子进程传输会被立即关闭，不留残余进程。
 
@@ -388,6 +392,8 @@ npm run setup   # 首次运行：克隆并构建固定版本引擎，打上仅�
 npm start       # 复制 web/ 资源、启动引擎、控制桥与 ghost MCP 子进程
 npm run stop    # 停止当前项目的启动进程；先 SIGTERM，必要时 SIGKILL
 npm test        # 运行全部 node 单元测试
+npm run test:installer  # 运行安装向导的 Python 单元测试
+npm run watch   # 开发期：web/、shared/ 改动后自动复制到引擎目录（配合另一个终端的 npm start）
 ```
 
 浏览器打开 <http://127.0.0.1:8000/>。按 `Ctrl-C`、发送 `SIGTERM`，或在另一个终端执行 `npm run stop`，即可干净停止引擎、桥和 ghost 子进程，无需进程守护工具。`npm run stop` 只匹配当前项目目录下的 `scripts/start.mjs` / `dist/index.js`，不会误杀其他副本；超时后会对残留进程执行 `SIGKILL`。

@@ -51,6 +51,25 @@ test('health reports offline from adb', async () => {
   });
 });
 
+test('health derives online state from the device list without a second adb query', async () => {
+  const calls = { listDevices: 0, isOnline: 0 };
+  const adb = {
+    getSerial: () => 'USB-1',
+    listDevices: async () => {
+      calls.listDevices += 1;
+      return [{ serial: 'USB-1', state: 'device', selectable: true }];
+    },
+    isOnline: async () => { calls.isOnline += 1; return true; },
+    keyEvent: async () => {},
+  };
+  await withBridge({ adb }, async (address) => {
+    const res = await fetch(`${address}/health`);
+    assert.deepEqual(await res.json(), { ok: true, online: true, serial: 'USB-1', mode: 'usb' });
+    assert.equal(calls.listDevices, 1);
+    assert.equal(calls.isOnline, 0, 'the device list already answered the online question');
+  });
+});
+
 test('keyevent accepts home and maps to adb', async () => {
   fakeAdb.last = undefined;
   await withBridge({}, async (address) => {
@@ -150,10 +169,17 @@ test('multi-chunk oversized body returns a single 413 without crashing the bridg
       req.end();
     });
 
-    assert.equal(requestError, undefined);
-    assert.equal(responses.length, 1);
-    assert.equal(responses[0].status, 413);
-    assert.deepEqual(JSON.parse(responses[0].body), { error: 'payload too large' });
+    // The server answers 413 as soon as the cap is crossed and may close the
+    // socket while the client is still writing the remaining chunks. In that
+    // race the client sees ECONNRESET instead of the response; either way the
+    // important contract is that the bridge stays alive afterwards.
+    if (requestError) {
+      assert.match(requestError.message, /ECONNRESET/);
+    } else {
+      assert.equal(responses.length, 1);
+      assert.equal(responses[0].status, 413);
+      assert.deepEqual(JSON.parse(responses[0].body), { error: 'payload too large' });
+    }
     assert.equal(fakeAdb.last, undefined);
 
     // The service must still be alive and serving after the oversized POST.
@@ -1684,6 +1710,158 @@ test('wireless: switch-to-USB response exposes scan results for the picker', asy
       selected: 'USB-A',
       devices: [{ serial: 'USB-A', selectable: true }],
     });
+  });
+});
+
+test('/chat returns 503 while the runtime ghost is unavailable', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-chat-off-'));
+  const chatConfig = createChatConfigStore({ file: join(dir, 'chat.json') });
+  chatConfig.save({ enabled: true, baseUrl: 'http://x/v1', model: 'm', apiKey: 'k' });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await withBridge({
+    chatConfig,
+    chat: { isAvailable: () => false, run: async () => { throw new Error('must not run'); } },
+  }, async (address) => {
+    const res = await fetch(`${address}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'hi' }),
+    });
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), { error: 'chat unavailable' });
+  });
+});
+
+test('POST /chat/stream streams thinking and reply as SSE events', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-chat-stream-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const chatConfig = createChatConfigStore({ file: join(dir, 'chat.json') });
+  chatConfig.save({ enabled: true, baseUrl: 'http://x/v1', model: 'm', apiKey: 'k' });
+
+  await withBridge({
+    chatConfig,
+    chat: {
+      isAvailable: () => true,
+      runStream: async (message, lang, config, emit) => {
+        emit({ type: 'reasoning', delta: '想' });
+        emit({ type: 'content', delta: '答' });
+        emit({ type: 'done' });
+      },
+    },
+  }, async (address) => {
+    const res = await fetch(`${address}/chat/stream`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'hi', lang: 'zh' }),
+    });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /text\/event-stream/);
+    const text = await res.text();
+    assert.match(text, /event: reasoning/);
+    assert.match(text, /"delta":"想"/);
+    assert.match(text, /event: content/);
+    assert.match(text, /event: done/);
+  });
+});
+
+test('POST /api/chat-preflight/model/test tests submitted settings without saving them', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-model-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const chatConfig = createChatConfigStore({ file: join(dir, 'chat.json') });
+  let submitted = null;
+  await withBridge({
+    chatConfig,
+    chatPreflight: {
+      testModel: async (candidate) => { submitted = candidate; return { ok: true }; },
+    },
+  }, async (address) => {
+    const res = await fetch(`${address}/api/chat-preflight/model/test`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ baseUrl: 'https://new.test/v1', model: 'new-model', apiKey: 'sk-new' }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.deepEqual(submitted, { baseUrl: 'https://new.test/v1', model: 'new-model', apiKey: 'sk-new' });
+    assert.equal(chatConfig.load().baseUrl, 'http://192.168.3.123:8080/v1');
+  });
+});
+
+test('GET /api/chat-preflight exposes ghost and model checks', async () => {
+  await withBridge({
+    chatPreflight: {
+      checkGhost: async () => ({ available: true, reason: null }),
+      checkModel: async () => ({ available: false, reason: '未配置 API Key' }),
+    },
+  }, async (address) => {
+    const res = await fetch(`${address}/api/chat-preflight`);
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.deepEqual(payload.ghost, { available: true, reason: null });
+    assert.deepEqual(payload.model, { available: false, reason: '未配置 API Key' });
+  });
+});
+
+test('POST /api/chat-preflight/ghost/install calls the installer', async () => {
+  let called = false;
+  await withBridge({
+    chatPreflight: {
+      installGhost: async () => { called = true; return { ok: true }; },
+    },
+  }, async (address) => {
+    const res = await fetch(`${address}/api/chat-preflight/ghost/install`, { method: 'POST' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal(called, true);
+  });
+});
+
+test('GET /api/chat-preflight/import-sources lists configs found inside Termux', async () => {
+  await withBridge({
+    adb: {
+      ...fakeAdb,
+      getSerial: () => 'PHONE-1',
+      shell: async (args, serial) => {
+        assert.equal(serial, 'PHONE-1');
+        return args[3].includes('config.toml') ? 'model = "demo"\n' : '';
+      },
+    },
+  }, async (address) => {
+    const res = await fetch(`${address}/api/chat-preflight/import-sources`);
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.deepEqual(payload.sources.map((s) => [s.id, s.found]), [['codex', true]]);
+  });
+});
+
+test('POST /api/chat-preflight/model/import saves the selected phone config', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-import-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const chatConfig = createChatConfigStore({ file: join(dir, 'chat.json') });
+  await withBridge({
+    adb: {
+      ...fakeAdb,
+      getSerial: () => 'PHONE-1',
+      shell: async (args, serial) => {
+        assert.equal(serial, 'PHONE-1');
+        return 'model = "demo"\nmodel_provider = "p"\n'
+          + '[model_providers.p]\nbase_url = "https://example.test/v1"\n'
+          + 'experimental_bearer_token = "sk-phone-key"\n';
+      },
+    },
+    chatConfig,
+  }, async (address) => {
+    const res = await fetch(`${address}/api/chat-preflight/model/import`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sourceId: 'codex' }),
+    });
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.sourceId, 'codex');
+    assert.equal(JSON.stringify(payload).includes('sk-phone-key'), false);
+    assert.equal(chatConfig.load().apiKey, 'sk-phone-key');
   });
 });
 

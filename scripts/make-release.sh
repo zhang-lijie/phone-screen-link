@@ -3,6 +3,10 @@
 # Usage: make-release.sh [--dir OUT] TAG
 #   OUT   output directory (default: current directory)
 #   TAG   git tag, e.g. v1.0.0
+#
+# After publishing, compute `shasum -a 256` of the tarball and update
+# RELEASE_VERSION / RELEASE_SHA256 in install.sh; installs fail closed on
+# a checksum mismatch.
 set -eu
 
 OUT="."

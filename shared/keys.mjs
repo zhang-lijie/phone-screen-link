@@ -185,12 +185,16 @@ export const MESSAGES = {
     'chat.button': 'Chat assistant',
     'chat.title': 'Chat assistant',
     'chat.close': 'Close chat',
+    'chat.fontDecrease': 'Decrease message text size',
+    'chat.fontIncrease': 'Increase message text size',
     'chat.dock': 'Dock chat beside the screen',
     'chat.undock': 'Undock chat',
     'chat.dockNarrow': 'Side-by-side needs a window at least 720px wide',
     'chat.splitter': 'Drag to resize the two panels',
     'chat.placeholder': 'Ask anything, or type / for quick commands',
     'chat.send': 'Send',
+    'chat.stop': 'Stop generating',
+    'chat.stopped': 'Generation stopped',
     'chat.cmdDone': 'Done: {name}',
     'chat.cmdFailed': 'Command failed: {error}',
     'chat.clear': 'Clear chat',
@@ -198,6 +202,9 @@ export const MESSAGES = {
     'chat.expand': 'Double-click to expand',
     'chat.collapse': 'Double-click to collapse',
     'chat.running': 'Working…',
+    'chat.thinking': 'Thinking ({count} chars)',
+    'chat.toolCalled': 'Call {name} {args}',
+    'chat.toolResult': '→ {summary}',
     'chat.error.network': 'Cannot reach the chat service — {error}',
     'chat.error.request': 'Request failed ({status}) — {error}',
     'chat.error.disabled': 'Chat is disabled or the model name is empty — set it in the chat settings.',
@@ -215,6 +222,27 @@ export const MESSAGES = {
     'chat.settings.save': 'Save chat settings',
     'chat.settings.saved': 'Chat settings saved',
     'chat.settings.saveFailed': 'Save failed — {error}',
+    'chat.settings.testing': 'Testing the model…',
+    'chat.settings.tested': 'Model test passed — chat enabled',
+    'chat.settings.testFailed': 'Model test failed — {reason}',
+    'chat.settings.import': 'Import from phone',
+    'chat.settings.importConfirm': 'Import selected',
+    'chat.settings.importing': 'Reading phone config…',
+    'chat.settings.imported': 'Imported {label}: {model} at {baseUrl}{warning}',
+    'chat.settings.importFailed': 'Import failed — {error}',
+    'chat.settings.noSources': 'No agent config found in Termux',
+    'chat.gate.title': 'Chat assistant',
+    'chat.gate.close': 'Close',
+    'chat.gate.retry': 'Retry',
+    'chat.gate.install': 'Install ghost',
+    'chat.gate.settings': 'Open settings',
+    'chat.gate.checking': 'Checking ghost and the model…',
+    'chat.gate.ghostUv': 'uvx is not installed. Install uv first: curl -LsSf https://astral.sh/uv/install.sh | sh',
+    'chat.gate.ghostMissing': 'ghost is not installed or cannot start.',
+    'chat.gate.installing': 'Installing ghost…',
+    'chat.gate.installFailed': 'Failed to install ghost — {error}',
+    'chat.gate.modelMissing': 'The model is not configured. Set the base URL, model name and API key in settings.',
+    'chat.gate.checkFailed': 'Preflight failed — {error}',
     'device.title': 'Choose a phone',
     'device.multiple': 'Choose phone ({count})',
     'device.none': 'Waiting for phone',
@@ -416,12 +444,16 @@ export const MESSAGES = {
     'chat.button': '聊天助手',
     'chat.title': '聊天助手',
     'chat.close': '关闭聊天',
+    'chat.fontDecrease': '缩小消息文字',
+    'chat.fontIncrease': '放大消息文字',
     'chat.dock': '与画面并排显示',
     'chat.undock': '取消并排显示',
     'chat.dockNarrow': '窗口宽度至少 720px 才能并排显示',
     'chat.splitter': '拖动调整两侧大小',
     'chat.placeholder': '输入指令，或输入 / 查看快捷命令',
     'chat.send': '发送',
+    'chat.stop': '停止生成',
+    'chat.stopped': '已停止生成',
     'chat.cmdDone': '已执行：{name}',
     'chat.cmdFailed': '命令执行失败：{error}',
     'chat.clear': '清空对话',
@@ -429,6 +461,9 @@ export const MESSAGES = {
     'chat.expand': '双击展开',
     'chat.collapse': '双击收起',
     'chat.running': '正在执行…',
+    'chat.thinking': '思考过程（{count} 字）',
+    'chat.toolCalled': '调用 {name} {args}',
+    'chat.toolResult': '→ {summary}',
     'chat.error.network': '无法连接聊天服务 — {error}',
     'chat.error.request': '请求失败（{status}）— {error}',
     'chat.error.disabled': '聊天未启用或模型名为空 — 请在设置的聊天分组中填写。',
@@ -446,6 +481,27 @@ export const MESSAGES = {
     'chat.settings.saved': '聊天设置已保存',
     'chat.settings.save': '保存聊天设置',
     'chat.settings.saveFailed': '保存失败 — {error}',
+    'chat.settings.testing': '正在测试模型…',
+    'chat.settings.tested': '模型测试通过，已启用聊天',
+    'chat.settings.testFailed': '模型测试失败 — {reason}',
+    'chat.settings.import': '从手机导入',
+    'chat.settings.importConfirm': '导入所选配置',
+    'chat.settings.importing': '正在读取手机配置…',
+    'chat.settings.imported': '已导入 {label}：{model}（{baseUrl}）{warning}',
+    'chat.settings.importFailed': '导入失败 — {error}',
+    'chat.settings.noSources': '未在 Termux 中发现智能体配置',
+    'chat.gate.title': '聊天助手',
+    'chat.gate.close': '关闭',
+    'chat.gate.retry': '重试检测',
+    'chat.gate.install': '安装 ghost',
+    'chat.gate.settings': '打开设置',
+    'chat.gate.checking': '正在检测 ghost 与模型配置…',
+    'chat.gate.ghostUv': '未安装 uvx，请先安装 uv：curl -LsSf https://astral.sh/uv/install.sh | sh',
+    'chat.gate.ghostMissing': 'ghost 尚未安装或无法启动。',
+    'chat.gate.installing': '正在安装 ghost…',
+    'chat.gate.installFailed': 'ghost 安装失败 — {error}',
+    'chat.gate.modelMissing': '大模型配置不可用，请在设置中填写服务地址、模型名和 API Key。',
+    'chat.gate.checkFailed': '前置检测失败 — {error}',
     'device.title': '选择手机',
     'device.multiple': '选择手机（{count}）',
     'device.none': '等待手机连接',
@@ -939,6 +995,78 @@ export function chatInputModeTargets(chatOpen) {
   return chatOpen
     ? { keyboard: false, uhid: false, touch: false }
     : { keyboard: true, uhid: false, touch: true };
+}
+
+// Chat message font scale. Adjusted from the chat header; only the message
+// area uses it, not the rest of the page or the settings panel.
+export const CHAT_FONT_SCALE_KEY = 'phone-link-chat-font-scale';
+export const CHAT_FONT_SCALE_DEFAULT = 1;
+export const CHAT_FONT_SCALE_MIN = 0.8;
+export const CHAT_FONT_SCALE_MAX = 1.6;
+export const CHAT_FONT_SCALE_STEP = 0.1;
+
+export function clampChatFontScale(value) {
+  const number = typeof value === 'number' ? value : Number.parseFloat(value);
+  if (!Number.isFinite(number)) return CHAT_FONT_SCALE_DEFAULT;
+  return Math.min(CHAT_FONT_SCALE_MAX, Math.max(CHAT_FONT_SCALE_MIN, number));
+}
+
+export function readChatFontScale(storage) {
+  try {
+    const raw = storage?.getItem?.(CHAT_FONT_SCALE_KEY);
+    if (raw === null || raw === undefined) return CHAT_FONT_SCALE_DEFAULT;
+    return clampChatFontScale(raw);
+  } catch {
+    return CHAT_FONT_SCALE_DEFAULT;
+  }
+}
+
+export function writeChatFontScale(storage, value) {
+  const scale = clampChatFontScale(value);
+  try {
+    storage?.setItem?.(CHAT_FONT_SCALE_KEY, String(scale));
+  } catch {
+    // Storage may be unavailable (private mode); the UI still applies it.
+  }
+  return scale;
+}
+
+// Floating chat panel size. The resize handle writes it on drag end.
+export const CHAT_SIZE_KEY = 'phone-link-chat-size';
+export const CHAT_SIZE_DEFAULT = Object.freeze({ width: 340, height: 440 });
+export const CHAT_SIZE_MIN = Object.freeze({ width: 280, height: 200 });
+export const CHAT_SIZE_MAX = Object.freeze({ width: 720, height: 600 });
+
+export function clampChatSize(width, height) {
+  const clamp = (value, min, max, fallback) => {
+    const number = typeof value === 'number' ? value : Number.parseFloat(value);
+    return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback;
+  };
+  return {
+    width: clamp(width, CHAT_SIZE_MIN.width, CHAT_SIZE_MAX.width, CHAT_SIZE_DEFAULT.width),
+    height: clamp(height, CHAT_SIZE_MIN.height, CHAT_SIZE_MAX.height, CHAT_SIZE_DEFAULT.height),
+  };
+}
+
+export function readChatSize(storage) {
+  try {
+    const raw = storage?.getItem?.(CHAT_SIZE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return clampChatSize(parsed?.width, parsed?.height);
+  } catch {
+    return null;
+  }
+}
+
+export function writeChatSize(storage, size) {
+  const saved = clampChatSize(size?.width, size?.height);
+  try {
+    storage?.setItem?.(CHAT_SIZE_KEY, JSON.stringify(saved));
+  } catch {
+    // Storage disabled: the size simply won't survive a reload.
+  }
+  return saved;
 }
 
 // Chat dock (side-by-side) mode. Kept in localStorage like the drag position.

@@ -7,6 +7,24 @@ const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8')
 const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
 const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
 
+test('CSP allows only loopback assets and the control bridge', () => {
+  const meta = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/);
+  assert.ok(meta, 'index.html must declare a CSP');
+  const csp = meta[1];
+  assert.match(csp, /default-src 'self'/);
+  assert.match(csp, /script-src 'self'/);
+  assert.match(csp, /connect-src 'self' http:\/\/127\.0\.0\.1:8100 http:\/\/localhost:8100 ws: wss:/);
+  assert.match(csp, /object-src 'none'/);
+  assert.doesNotMatch(csp, /script-src[^;]*'unsafe-inline'/);
+});
+
+test('stream scroll uses a rAF-batched helper instead of per-token layout writes', () => {
+  assert.match(app, /function scheduleChatScroll\(\)/);
+  assert.match(app, /chatScrollRaf = requestAnimationFrame\(\(\) => \{[\s\S]*?chatMessagesEl\.scrollTop = chatMessagesEl\.scrollHeight/);
+  assert.match(app, /scheduleChatScroll\(\);\s*\}\);\s*if \(!hasDetail\)/);
+  assert.doesNotMatch(app, /chatMessagesEl\.scrollTop = chatMessagesEl\.scrollHeight;\s*\}\);\s*if \(!hasDetail\)/);
+});
+
 test('every standalone normal-layout stream rule keeps a 400px minimum', () => {
   const normalRules = [...css.matchAll(/^[ \t]*#stream\s*\{([^}]*)\}/gm)];
   assert.ok(normalRules.length >= 2, 'expected the base and later standalone #stream rules');

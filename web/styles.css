@@ -10,6 +10,11 @@
   --status-scale: 1;
   --ui-text-soft: color-mix(in srgb, var(--ui-text-color) 85%, transparent);
   --ui-text-muted: color-mix(in srgb, var(--ui-text-color) 62%, transparent);
+  /* Tool-rail icons: one palette for every entry, selected = success green. */
+  --nav-icon-idle: #fff;
+  --nav-icon-selected: #10b981;
+  --nav-icon-glow: rgba(255, 255, 255, 0.5);
+  --nav-icon-selected-glow: rgba(16, 185, 129, 0.55);
 }
 
 * {
@@ -210,6 +215,10 @@ body.screen-fullscreen #stream .control-buttons-list {
 }
 
 #stream .control-button {
+  /* Engine SVGs bake fill="var(--svg-button-fill)" into their <path>s; that
+     presentation attribute wins over an inherited <svg> fill, so recolour the
+     variable on the button instead. */
+  --svg-button-fill: var(--nav-icon-idle);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -228,16 +237,18 @@ body.screen-fullscreen #stream .control-buttons-list {
 #stream .control-button:hover {
   background: #262b34;
   opacity: 1;
+  box-shadow: 0 0 10px var(--nav-icon-glow);
 }
 
 #stream .control-button > svg {
   width: calc(20px * var(--rail-scale));
   height: calc(20px * var(--rail-scale));
-  fill: #aeb5c2;
+  fill: var(--nav-icon-idle);
 }
 
 #stream .control-button:hover > svg {
-  fill: #e8eaf0;
+  fill: var(--nav-icon-idle);
+  filter: drop-shadow(0 0 4px var(--nav-icon-glow));
 }
 
 /* The engine renders each toolbox entry as a bare icon with only a tooltip.
@@ -291,18 +302,27 @@ body.nav-text-only #stream .control-button[data-label]::after {
   height: 0;
 }
 
+#stream .control-wrapper > input[type="checkbox"]:checked + label.control-button {
+  --svg-button-fill: var(--nav-icon-selected);
+}
+
 #stream .control-wrapper > input[type="checkbox"]:checked + label > svg {
-  fill: #10b981;
+  fill: var(--nav-icon-selected);
 }
 
 #stream .control-wrapper > label.control-button > svg {
   width: calc(20px * var(--rail-scale));
   height: calc(20px * var(--rail-scale));
-  fill: #aeb5c2;
+  fill: var(--nav-icon-idle);
 }
 
+/* Hover only adds glow; fill stays governed by the checked rule above. */
 #stream .control-wrapper > label.control-button:hover > svg {
-  fill: #e8eaf0;
+  filter: drop-shadow(0 0 4px var(--nav-icon-glow));
+}
+
+#stream .control-wrapper > input[type="checkbox"]:checked + label:hover > svg {
+  filter: drop-shadow(0 0 5px var(--nav-icon-selected-glow));
 }
 
 /* The engine ships the two-images checkbox as an on-icon and an off-icon and
@@ -325,19 +345,50 @@ body.nav-text-only #stream .control-button[data-label]::after {
 /* Gear entry injected into the engine's right-hand rail by app.js. It is a
    normal toolbox button, so it inherits the compact sizing and label rules. */
 #stream .control-button.settings-button > svg {
-  fill: #9fb6d8;
-}
-
-#stream .control-button.settings-button:hover > svg {
-  fill: #5b9aff;
+  fill: var(--nav-icon-idle);
 }
 
 #stream .control-button.wireless-button > svg {
-  fill: #9fb6d8;
+  fill: var(--nav-icon-idle);
+}
+
+#stream .control-button.settings-button:hover > svg {
+  fill: var(--nav-icon-idle);
+  filter: drop-shadow(0 0 4px var(--nav-icon-glow));
 }
 
 #stream .control-button.wireless-button:hover > svg {
-  fill: #5b9aff;
+  fill: var(--nav-icon-idle);
+  filter: drop-shadow(0 0 4px var(--nav-icon-glow));
+}
+
+/* Panel open = selected tool, including while hovered. */
+body.settings-open #stream .control-button.settings-button {
+  --svg-button-fill: var(--nav-icon-selected);
+}
+
+body.wireless-open #stream .control-button.wireless-button {
+  --svg-button-fill: var(--nav-icon-selected);
+}
+
+body.settings-open #stream .control-button.settings-button > svg {
+  fill: var(--nav-icon-selected);
+  filter: drop-shadow(0 0 5px var(--nav-icon-selected-glow));
+}
+
+body.settings-open #stream .control-button.settings-button:hover > svg {
+  fill: var(--nav-icon-selected);
+  filter: drop-shadow(0 0 6px var(--nav-icon-selected-glow));
+}
+
+body.wireless-open #stream .control-button.wireless-button > svg {
+  fill: var(--nav-icon-selected);
+  filter: drop-shadow(0 0 5px var(--nav-icon-selected-glow));
+}
+
+body.wireless-open #stream .control-button.wireless-button:hover > svg {
+  fill: var(--nav-icon-selected);
+  filter: drop-shadow(0 0 6px var(--nav-icon-selected-glow));
 }
 
 /* Wireless pairing is a separate modal: the form includes a deliberately
@@ -872,6 +923,50 @@ body.chat-open .chat-fab {
   display: none;
 }
 
+/* Bottom-right resize grip for the floating chat card. */
+.chat-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  touch-action: none;
+  background: linear-gradient(
+    135deg,
+    transparent 0 45%,
+    var(--ui-text-muted) 45% 55%,
+    transparent 55% 70%,
+    var(--ui-text-muted) 70% 80%,
+    transparent 80%
+  );
+  opacity: 0.7;
+}
+
+.chat-resize:hover {
+  opacity: 1;
+}
+
+body.chat-docked .chat-resize {
+  display: none;
+}
+
+/* Thinking indicator: the whole card breathes while the model is working. */
+.chat-panel.chat-working {
+  border-color: #2f6b52;
+  animation: chat-working-glow 1.4s ease-in-out infinite;
+}
+
+@keyframes chat-working-glow {
+  0%,
+  100% {
+    box-shadow: 0 18px 50px rgb(0 0 0 / 50%), 0 0 10px rgb(16 185 129 / 25%);
+  }
+  50% {
+    box-shadow: 0 18px 50px rgb(0 0 0 / 50%), 0 0 26px rgb(16 185 129 / 55%);
+  }
+}
+
 .chat-head {
   display: flex;
   align-items: center;
@@ -928,6 +1023,12 @@ body.chat-docked #chat-dock:hover {
   color: #5fd39b;
 }
 
+#chat-font-decrease,
+#chat-font-increase {
+  font-size: calc(13px * var(--ui-font-scale));
+  font-weight: 600;
+}
+
 .chat-messages {
   flex: 1;
   min-height: 0;
@@ -936,6 +1037,8 @@ body.chat-docked #chat-dock:hover {
   gap: 8px;
   padding: 10px 12px;
   overflow-y: auto;
+  /* Only the message area scales; the header and form stay put. */
+  font-size: calc(12px * var(--ui-font-scale) * var(--chat-message-scale, 1));
 }
 
 /* The empty hint centers itself in the message area until the first bubble. */
@@ -1109,6 +1212,38 @@ body.chat-docked #chat-dock:hover {
   color: var(--ui-text-soft);
   font: 500 calc(11px * var(--ui-font-scale))/1 system-ui, -apple-system, sans-serif;
   cursor: pointer;
+}
+
+.chat-form button svg {
+  fill: currentColor;
+}
+
+/* Stop and clear are icon-only controls: the glyph is doubled, but the button
+   itself keeps the compact footprint of the other form buttons. */
+#chat-stop,
+#chat-clear {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6px;
+}
+
+#chat-stop svg,
+#chat-clear svg {
+  width: 24px;
+  height: 24px;
+}
+
+.chat-form button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+#chat-stop:hover:not(:disabled),
+#chat-clear:hover:not(:disabled) {
+  background: #3a2323;
+  border-color: #6e3430;
+  color: #e8a49e;
 }
 
 .chat-actions button:hover {
@@ -1309,4 +1444,58 @@ body.chat-docked.screen-fullscreen #stream .control-buttons-list {
 .dock-splitter:hover span,
 .dock-splitter.dragging span {
   background: #5b9aff;
+}
+
+.chat-gate-panel {
+  max-width: 420px;
+}
+
+.chat-gate-panel .settings-note {
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.chat-settings-import .settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chat-settings-import button {
+  cursor: pointer;
+}
+
+.chat-thinking-toggle {
+  display: block;
+  margin-bottom: 4px;
+  background: none;
+  border: 0;
+  color: var(--ui-text-color);
+  cursor: pointer;
+  font-size: 0.85em;
+  opacity: 0.75;
+  padding: 0;
+}
+
+.chat-transcript {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.chat-line--reasoning {
+  font-size: 0.85em;
+  opacity: 0.7;
+  border-left: 2px solid #5b9aff;
+  padding-left: 6px;
+}
+
+.chat-line--tool {
+  font-size: 0.85em;
+  color: #5b9aff;
+}
+
+.chat-collapsed .chat-line--reasoning,
+.chat-collapsed .chat-line--tool {
+  display: none;
 }

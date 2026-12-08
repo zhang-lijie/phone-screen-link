@@ -3,12 +3,13 @@ import { copyFileSync, mkdirSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { adb, bundledAdbDir, DEFAULT_USB_SERIAL, isMissingAdbError } from '../server/adb.mjs';
-import { runAgentTurn, runPresetCommand } from '../server/chat-agent.mjs';
+import { runAgentTurn, runAgentTurnStream, runPresetCommand } from '../server/chat-agent.mjs';
 import { createChatConfigStore } from '../server/chat-config.mjs';
 import { createBridge } from '../server/bridge.mjs';
 import { createConnectionConfigStore, resolveInitialConnection } from '../server/connection-config.mjs';
 import { createConnectionService } from '../server/connection-service.mjs';
 import { createGhostClient } from '../server/ghost-client.mjs';
+import { createChatPreflight } from '../server/chat-preflight.mjs';
 import { engineDir } from './setup.mjs';
 
 const BRIDGE_PORT = 8100;
@@ -19,7 +20,7 @@ const ENGINE_URL = `http://127.0.0.1:${ENGINE_PORT}/`;
 const USB_RECHECK_MS = 5_000;
 const READY_TIMEOUT_MS = 30_000;
 const READY_POLL_MS = 250;
-const GHOST_START_TIMEOUT_MS = 25_000;
+export const GHOST_START_TIMEOUT_MS = 120_000;
 const ABORTED = Symbol('startup-aborted');
 
 export const ADB_MISSING_HINT =
@@ -260,8 +261,9 @@ export async function main(deps = {}) {
     const chatConfig = makeChatConfig({ file: join(projectDir, 'state', 'chat.json') });
     try {
       ghost = makeGhost({ getSerial: () => adbClient.getSerial(), env: ghostEnv(env, projectDir) });
-      // A hanging ghost.start() (e.g. uvx stuck downloading) must not block
-      // the bridge: bound it and fall into the chat-disabled catch below.
+      // A hanging ghost.start() (e.g. uvx stuck downloading) must not block the
+      // bridge: bound it and fall into the chat-disabled catch below. The first
+      // run downloads the package and its dependencies, which can exceed 25s.
       ghostStart = withTimeout(ghost.start(), ghostStartTimeoutMs, 'ghost MCP server start');
       await ghostStart;
       ghostStart = undefined;
@@ -279,38 +281,66 @@ export async function main(deps = {}) {
     }
     if (aborted) throw new Error('startup aborted');
 
-    // The bridge passes the config it already loaded for the enablement gate;
-    // re-loading here would race a concurrent settings save (TOCTOU).
-    const chat = ghost
-      ? {
-          run: (userText, lang, config) => runAgentTurn({
-            config,
-            ghost,
-            userText,
-            lang,
-            // Real lock/sleep state comes from ADB; ghost has no lock tool.
-            deps: {
-              getSerial: () => adbClient.getSerial(),
-              isLocked: (serial) => adbClient.isLocked(serial),
-            },
-          }),
-          runCommand: (commandId, lang) => runPresetCommand({
-            commandId,
-            lang,
-            deps: {
-              ghost,
-              getSerial: () => adbClient.getSerial(),
-              isLocked: (serial) => adbClient.isLocked(serial),
-            },
-          }),
-        }
-      : undefined;
+    // The chat object stays installed even when ghost failed to boot so a
+    // runtime install can reconnect it without restarting the whole app.
+    // Every call reads the current `ghost` binding, never a stale snapshot.
+    const chat = {
+      isAvailable: () => Boolean(ghost) && !ghostStopped,
+      run: (userText, lang, config) => runAgentTurn({
+        config,
+        ghost,
+        userText,
+        lang,
+        // Real lock/sleep state comes from ADB; ghost has no lock tool.
+        deps: {
+          getSerial: () => adbClient.getSerial(),
+          isLocked: (serial) => adbClient.isLocked(serial),
+        },
+      }),
+      runStream: (userText, lang, config, onEvent, signal) => runAgentTurnStream({
+        config,
+        ghost,
+        userText,
+        lang,
+        onEvent,
+        deps: {
+          getSerial: () => adbClient.getSerial(),
+          isLocked: (serial) => adbClient.isLocked(serial),
+          signal,
+        },
+      }),
+      runCommand: (commandId, lang) => runPresetCommand({
+        commandId,
+        lang,
+        deps: {
+          ghost,
+          getSerial: () => adbClient.getSerial(),
+          isLocked: (serial) => adbClient.isLocked(serial),
+        },
+      }),
+    };
+
+    const chatRuntime = {
+      isAvailable: () => Boolean(ghost) && !ghostStopped,
+      ensure: async () => {
+        if (ghost && !ghostStopped) return;
+        const candidate = makeGhost({ getSerial: () => adbClient.getSerial(), env: ghostEnv(env, projectDir) });
+        ghostStart = withTimeout(candidate.start(), ghostStartTimeoutMs, 'ghost MCP server start');
+        await ghostStart;
+        ghostStart = undefined;
+        ghost = candidate;
+        ghostStopped = false;
+      },
+    };
+    const chatPreflight = createChatPreflight({ chatConfig, chatRuntime });
 
     bridge = makeBridge({
       adb: adbClient,
       port: bridgeStep.port,
       chatConfig,
       chat,
+      chatPreflight,
+      chatRuntime,
       connectionService,
     });
     bridgeStart = bridge.start();
