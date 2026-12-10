@@ -122,8 +122,16 @@
         <button type="button" id="settings-close" data-i18n-aria="settings.close" aria-label="Close settings">&times;</button>
       </header>
 
-      <!-- Group: 投屏设置 -->
-      <h3 class="settings-group" data-i18n="settings.groupStream">Stream</h3>
+      <div class="settings-body">
+      <nav class="settings-tabs" role="tablist" aria-orientation="vertical" aria-label="Settings sections">
+        <button type="button" role="tab" id="settings-tab-stream" aria-controls="settings-pane-stream" aria-selected="true" data-pane="stream" data-i18n="settings.groupStream">Stream</button>
+        <button type="button" role="tab" id="settings-tab-control" aria-controls="settings-pane-control" aria-selected="false" data-pane="control" data-i18n="settings.groupControl">Control</button>
+        <button type="button" role="tab" id="settings-tab-display" aria-controls="settings-pane-display" aria-selected="false" data-pane="display" data-i18n="settings.groupDisplay">Display</button>
+        <button type="button" role="tab" id="settings-tab-language" aria-controls="settings-pane-language" aria-selected="false" data-pane="language" data-i18n="settings.groupLanguage">Language</button>
+        <button type="button" role="tab" id="settings-tab-chat" aria-controls="settings-pane-chat" aria-selected="false" data-pane="chat" data-i18n="chat.settings.group">Chat</button>
+      </nav>
+      <div class="settings-panes">
+      <section class="settings-pane" role="tabpanel" id="settings-pane-stream" aria-labelledby="settings-tab-stream" data-pane="stream">
       <label class="setting-row">
         <span data-i18n="settings.resolution">Resolution</span>
         <select id="set-resolution">
@@ -151,8 +159,8 @@
         </select>
       </label>
 
-      <!-- Group: 控制设置 -->
-      <h3 class="settings-group" data-i18n="settings.groupControl">Control</h3>
+      </section>
+      <section class="settings-pane" role="tabpanel" id="settings-pane-control" aria-labelledby="settings-tab-control" data-pane="control" hidden>
       <label class="setting-row setting-row--check">
         <span data-i18n="settings.audio">Audio</span>
         <input type="checkbox" id="set-audio">
@@ -189,8 +197,8 @@
         <input type="checkbox" id="set-auto-resize-window">
       </label>
 
-      <!-- Group: 显示设置 -->
-      <h3 class="settings-group" data-i18n="settings.groupDisplay">Display</h3>
+      </section>
+      <section class="settings-pane" role="tabpanel" id="settings-pane-display" aria-labelledby="settings-tab-display" data-pane="display" hidden>
       <label class="setting-row">
         <span data-i18n="settings.uiFontSize">UI font size</span>
         <select id="set-ui-font-size">
@@ -232,8 +240,8 @@
         </select>
       </label>
 
-      <!-- Group: 语言设置 -->
-      <h3 class="settings-group" data-i18n="settings.groupLanguage">Language</h3>
+      </section>
+      <section class="settings-pane" role="tabpanel" id="settings-pane-language" aria-labelledby="settings-tab-language" data-pane="language" hidden>
       <label class="setting-row">
         <span data-i18n="settings.language">Language</span>
         <select id="set-language">
@@ -243,8 +251,8 @@
         </select>
       </label>
 
-      <!-- Group: 聊天设置 -->
-      <h3 class="settings-group" data-i18n="chat.settings.group">Chat</h3>
+      </section>
+      <section class="settings-pane" role="tabpanel" id="settings-pane-chat" aria-labelledby="settings-tab-chat" data-pane="chat" hidden>
       <label class="setting-row setting-row--check">
         <span data-i18n="chat.settings.enabled">Enable chat</span>
         <input type="checkbox" id="set-chat-enabled">
@@ -279,6 +287,9 @@
       <div class="settings-actions chat-settings-save">
         <span id="chat-settings-status" class="chat-settings-status" role="status" aria-live="polite"></span>
         <button type="button" id="chat-settings-save" data-i18n="chat.settings.save">Save chat settings</button>
+      </div>
+      </section>
+      </div>
       </div>
 
       <p class="settings-note" data-i18n="settings.note">Auto tries 1280 first and steps down if the phone rejects it. Applying restarts the picture.</p>

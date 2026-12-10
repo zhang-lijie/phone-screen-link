@@ -151,6 +151,44 @@ const WIRELESS_SVG = '<svg viewBox="0 0 24 24" width="48" height="48" aria-hidde
   '</svg>';
 
 const overlay = document.getElementById('settings-overlay');
+const SETTINGS_TAB_KEY = 'phoneLinkSettingsTab';
+const settingsTabButtons = [...document.querySelectorAll('#settings-overlay .settings-tabs [role="tab"]')];
+const settingsTabPanes = [...document.querySelectorAll('#settings-overlay .settings-pane')];
+
+function rememberedSettingsTab() {
+  try {
+    const saved = localStorage.getItem(SETTINGS_TAB_KEY);
+    if (saved && settingsTabPanes.some((pane) => pane.dataset.pane === saved)) return saved;
+  } catch {
+    // Storage may be disabled; fall back to the first tab.
+  }
+  return 'stream';
+}
+
+function selectSettingsTab(name, { persist = true } = {}) {
+  const target = settingsTabPanes.some((pane) => pane.dataset.pane === name) ? name : 'stream';
+  for (const button of settingsTabButtons) {
+    button.setAttribute('aria-selected', String(button.dataset.pane === target));
+    button.tabIndex = button.dataset.pane === target ? 0 : -1;
+  }
+  for (const pane of settingsTabPanes) pane.hidden = pane.dataset.pane !== target;
+  if (persist) {
+    try { localStorage.setItem(SETTINGS_TAB_KEY, target); } catch { /* ignore */ }
+  }
+}
+
+for (const button of settingsTabButtons) {
+  button.addEventListener('click', () => selectSettingsTab(button.dataset.pane));
+  button.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    const index = settingsTabButtons.indexOf(button);
+    const delta = event.key === 'ArrowDown' ? 1 : -1;
+    const next = settingsTabButtons[(index + delta + settingsTabButtons.length) % settingsTabButtons.length];
+    selectSettingsTab(next.dataset.pane);
+    next.focus();
+  });
+}
 const formFields = {
   resolution: document.getElementById('set-resolution'),
   maxFps: document.getElementById('set-fps'),
@@ -192,7 +230,9 @@ function openSettings() {
   fillChatForm();
   overlay.hidden = false;
   document.body.classList.add('settings-open');
-  formFields.resolution.focus();
+  selectSettingsTab(rememberedSettingsTab(), { persist: false });
+  // Only focus the resolution field when its tab is the visible one.
+  if (!formFields.resolution.closest?.('.settings-pane[hidden]')) formFields.resolution.focus();
 }
 
 function closeSettings() {
