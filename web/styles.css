@@ -167,6 +167,17 @@ body.screen-fullscreen #stream .control-buttons-list {
   background: #000;
 }
 
+/* Keep the transparent touch/scroll layer above the video canvas: an animated
+   filter on the canvas would otherwise hit-test on top and swallow all input. */
+#stream .video-layer,
+.pane-extra .video-layer {
+  z-index: 0;
+}
+#stream .touch-layer,
+.pane-extra .touch-layer {
+  z-index: 1;
+}
+
 #stream .video-layer,
 #stream .touch-layer {
   grid-area: 1 / 1;
@@ -180,6 +191,141 @@ body.screen-fullscreen #stream .control-buttons-list {
   /* White ring on the picture only (not the rail). box-shadow keeps the
      element box unchanged, so touch coordinate mapping stays exact. */
   box-shadow: 0 0 0 2px #fff;
+}
+
+/* Dual display: pane A (#stream) and pane B (.pane-extra) sit side by side.
+   Pane B mirrors pane A's engine-DOM styling (same grid/canvas rules) but is
+   display + touch only: its engine toolbox rail is hidden. */
+#stream-row {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  gap: 10px;
+  align-items: stretch;
+}
+#stream-row #stream {
+  min-width: 0;
+}
+.pane-extra {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: #000;
+}
+.pane-extra[hidden] {
+  display: none;
+}
+.pane-extra .device-view {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+.pane-extra .video {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  height: 100%;
+  background: #000;
+}
+.pane-extra .video-layer,
+.pane-extra .touch-layer {
+  grid-area: 1 / 1;
+  max-width: 100%;
+  max-height: calc(100% - 4px);
+  margin: 2px 0;
+  border-radius: 20px;
+  box-shadow: 0 0 0 2px #fff;
+}
+.pane-extra .control-buttons-list {
+  display: none;
+}
+
+/* Positional name tag on each pane (手机1 / 手机2 / ...), left-to-right. */
+.pane-label {
+  position: absolute;
+  top: 10px;
+  left: 14px;
+  z-index: 6;
+  pointer-events: none;
+  font: 600 12px/1.2 system-ui, -apple-system, sans-serif;
+  letter-spacing: 0.02em;
+  color: #fff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+/* Control-focus cue: a slow flowing light sweeps the active pane(s); inactive
+   panes sit in shadow. Which panes are active is decided by the sync toggle. */
+#stream,
+.pane-extra {
+  transition: filter 0.35s ease;
+}
+/* Flowing light hugs the picture edge. It lives on a pointer-events:none overlay
+   that tracks the canvas geometry, never on the canvas itself: a filter on the
+   canvas steals hit-testing from the touch layer and kills screen control. */
+#stream .video,
+.pane-extra .video {
+  position: relative;
+}
+.video-glow {
+  grid-area: 1 / 1;
+  pointer-events: none;
+  border-radius: 20px;
+  margin: 2px 0;
+  z-index: 2;
+  box-sizing: border-box;
+  padding: 3px;
+  opacity: 0;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+.pane-active .video-glow {
+  opacity: 1;
+  background: linear-gradient(120deg, #ff5a5a, #ffc846, #6ee66e, #6eb4ff, #dc78ff, #ff5a5a);
+  background-size: 300% 300%;
+  animation: video-edge-flow 6s linear infinite;
+}
+@keyframes video-edge-flow {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 300% 50%; }
+}
+.pane-dimmed .video {
+  filter: brightness(0.6) saturate(0.85);
+}
+.sync-button {
+  color: #e8eaf0; /* unselected: white */
+}
+.sync-button.sync-on {
+  color: #35d07f; /* selected: green */
+}
+/* The engine pins toolbox icon fills; let the sync icon follow our color so the
+   selected state is actually visible. */
+.sync-button svg,
+.sync-button svg path {
+  fill: currentColor;
+}
+.sync-badge {
+  font: 600 12px/1 system-ui, -apple-system, sans-serif;
+  color: #35d07f;
+  border: 1px solid rgba(53, 208, 127, 0.5);
+  border-radius: 999px;
+  padding: 3px 10px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
 }
 
 .settings-group {

@@ -286,26 +286,28 @@ export async function main(deps = {}) {
     // Every call reads the current `ghost` binding, never a stale snapshot.
     const chat = {
       isAvailable: () => Boolean(ghost) && !ghostStopped,
-      run: (userText, lang, config) => runAgentTurn({
+      run: (userText, lang, config, serial) => runAgentTurn({
         config,
         ghost,
         userText,
         lang,
         // Real lock/sleep state comes from ADB; ghost has no lock tool.
+        // A request-supplied serial (the dual-display control focus) wins over
+        // the bridge's active serial for this turn only.
         deps: {
-          getSerial: () => adbClient.getSerial(),
-          isLocked: (serial) => adbClient.isLocked(serial),
+          getSerial: () => serial || adbClient.getSerial(),
+          isLocked: (target) => adbClient.isLocked(target),
         },
       }),
-      runStream: (userText, lang, config, onEvent, signal) => runAgentTurnStream({
+      runStream: (userText, lang, config, onEvent, signal, serial) => runAgentTurnStream({
         config,
         ghost,
         userText,
         lang,
         onEvent,
         deps: {
-          getSerial: () => adbClient.getSerial(),
-          isLocked: (serial) => adbClient.isLocked(serial),
+          getSerial: () => serial || adbClient.getSerial(),
+          isLocked: (target) => adbClient.isLocked(target),
           signal,
         },
       }),

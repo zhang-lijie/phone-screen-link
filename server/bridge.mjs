@@ -248,6 +248,14 @@ export function createBridge({
     return serial;
   }
 
+  // A request may name the device to act on (the dual-display control focus).
+  // When a serial is supplied it is used as-is (callers online-check it via
+  // adb.isOnline); otherwise fall back to the bridge's selected serial.
+  async function resolveTargetSerial(res, requested) {
+    if (typeof requested === 'string' && requested !== '') return requested;
+    return await requireSelected(res);
+  }
+
   async function handleHealth(req, res) {
     // Reuse the same device enumeration resolveSerial already needs: a second
     // `adb get-state` here doubled the process count of every health poll.
@@ -382,7 +390,7 @@ export function createBridge({
       sendJson(res, 400, { error: 'unknown key' });
       return;
     }
-    const serial = await requireSelected(res);
+    const serial = await resolveTargetSerial(res, body?.serial);
     if (!serial) return;
     if (!(await adb.isOnline(serial))) {
       sendJson(res, 503, { error: 'device offline' });
@@ -407,8 +415,12 @@ export function createBridge({
       sendJson(res, 503, { error: 'chat disabled' });
       return;
     }
-    const serial = await requireSelected(res);
+    const serial = await resolveTargetSerial(res, body?.serial);
     if (!serial) return;
+    if (!(await adb.isOnline(serial))) {
+      sendJson(res, 503, { error: 'device offline' });
+      return;
+    }
 
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
@@ -427,7 +439,7 @@ export function createBridge({
     const onClose = () => controller.abort();
     res.on('close', onClose);
     try {
-      await chat.runStream(body.message, typeof body.lang === 'string' ? body.lang : undefined, config, sendEvent, controller.signal);
+      await chat.runStream(body.message, typeof body.lang === 'string' ? body.lang : undefined, config, sendEvent, controller.signal, serial);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       sendEvent({ type: 'error', message: detail });
@@ -461,14 +473,42 @@ export function createBridge({
       sendJson(res, 503, { error: 'chat disabled' });
       return;
     }
-    if (!(await requireSelected(res))) return;
+    // Broadcast mode (sync-all on): run one agent turn per requested serial and
+    // return per-phone results so the UI can show each phone's outcome.
+    if (Array.isArray(body?.serials) && body.serials.length) {
+      const results = [];
+      for (const target of body.serials) {
+        if (typeof target !== 'string' || !target) continue;
+        if (!(await adb.isOnline(target))) {
+          results.push({ serial: target, error: 'device offline' });
+          continue;
+        }
+        try {
+          const run = await chat.run(message, lang, config, target);
+          results.push({ serial: target, reply: run.reply, steps: run.steps });
+        } catch (err) {
+          results.push({
+            serial: target,
+            error: err instanceof Error && err.message ? err.message : 'chat request failed',
+          });
+        }
+      }
+      sendJson(res, 200, { results });
+      return;
+    }
+    const serial = await resolveTargetSerial(res, body?.serial);
+    if (!serial) return;
+    if (!(await adb.isOnline(serial))) {
+      sendJson(res, 503, { error: 'device offline' });
+      return;
+    }
     // Model/tool failures carry readable messages (model-client, agent
     // timeout): surface them as 502 so the frontend can show them in a
     // bubble. The config loaded for the gate is handed to the agent so
     // the store is read exactly once per request (no TOCTOU re-load).
     let result;
     try {
-      result = await chat.run(message, lang, config);
+      result = await chat.run(message, lang, config, serial);
     } catch (err) {
       const detail = err instanceof Error && err.message ? err.message : 'chat request failed';
       sendJson(res, 502, { error: detail });

@@ -438,18 +438,21 @@ function deviceStateText(device) {
 
 function renderDeviceButton() {
   if (!deviceButton) return;
-  if (DEVICE_ID) {
-    const current = deviceList.find((device) => device.serial === DEVICE_ID);
-    deviceButton.textContent = current ? deviceLabel(current) : shortSerial(DEVICE_ID);
-    deviceButton.title = t('device.switch');
-  } else if (deviceList.length) {
-    deviceButton.textContent = t('device.multiple', { count: deviceList.length });
+  const online = connectedSerials();
+  const focus = effectiveFocus();
+  const idx = focus ? paneIndex(focus) : null;
+  const dev = focus ? deviceList.find((d) => d.serial === focus) : null;
+  if (idx) {
+    deviceButton.textContent = `手机${idx}${dev && dev.model ? ` · ${dev.model}` : ''} · ${online.length}台`;
+    deviceButton.title = t('device.title');
+  } else if (online.length) {
+    deviceButton.textContent = t('device.multiple', { count: online.length });
     deviceButton.title = t('device.title');
   } else {
     deviceButton.textContent = t('device.none');
     deviceButton.title = t('device.title');
   }
-  deviceButton.hidden = !DEVICE_ID && deviceList.length === 0;
+  deviceButton.hidden = online.length === 0;
 }
 
 function renderDevicePicker() {
@@ -468,9 +471,12 @@ function renderDevicePicker() {
     button.type = 'button';
     button.className = 'device-item';
     button.dataset.serial = device.serial;
-    button.disabled = !device.selectable || switching || chatRunning;
+    button.disabled = !device.selectable;
+    const idx = paneIndex(device.serial);
     const name = document.createElement('span');
-    name.textContent = deviceLabel(device);
+    name.textContent = idx
+      ? `手机${idx}${device.model ? ` · ${device.model}` : ''}`
+      : deviceLabel(device);
     button.append(name);
     const state = deviceStateText(device);
     if (state) {
@@ -478,7 +484,8 @@ function renderDevicePicker() {
       detail.textContent = state;
       button.append(detail);
     }
-    button.addEventListener('click', () => selectDevice(device.serial));
+    // The picker now chooses the control focus (nav bar + chat), not the display.
+    button.addEventListener('click', () => setFocus(device.serial));
     item.append(button);
     deviceListEl.append(item);
   }
@@ -657,10 +664,11 @@ async function refreshDevices() {
 // window the picture stays at its negotiated resolution and leaves black
 // borders. Size both stacked layers to the available cell, preserving aspect
 // so pointer/touch mapping still matches the visible image.
-function fitStreamCanvas(info) {
-  const canvas = streamEl.querySelector('canvas.video-layer');
-  const touch = streamEl.querySelector('canvas.touch-layer');
-  const video = streamEl.querySelector('.video');
+function fitStreamCanvas(info, containerEl = streamEl) {
+  const root = containerEl || streamEl;
+  const canvas = root.querySelector('canvas.video-layer');
+  const touch = root.querySelector('canvas.touch-layer');
+  const video = root.querySelector('.video');
   if (!canvas || !video) return;
   let width = canvas.width;
   let height = canvas.height;
@@ -692,6 +700,17 @@ function fitStreamCanvas(info) {
     layer.style.width = `${fitted.width}px`;
     layer.style.height = `${fitted.height}px`;
   }
+  // The flowing-light overlay follows the picture exactly. It is a separate
+  // pointer-events:none layer, so the animated glow never sits on the canvas
+  // or the touch layer and cannot interfere with input.
+  let glow = video.querySelector(':scope > .video-glow');
+  if (!glow) {
+    glow = document.createElement('div');
+    glow.className = 'video-glow';
+    video.append(glow);
+  }
+  glow.style.width = `${fitted.width}px`;
+  glow.style.height = `${fitted.height}px`;
 }
 
 // The engine swaps in a fresh canvas and sets width/height when the codec
@@ -715,6 +734,7 @@ function labelToolbox() {
     if (labelKey) el.setAttribute('data-label', t(labelKey));
   }
   swapStatsAndDpad(list);
+  addSyncButton(list);
   addSettingsButton(list);
   addWirelessButton(list);
 }
@@ -838,6 +858,29 @@ function localizeStatsCanvas() {
 
 // The engine owns the rail, so our entry is injected into its DOM. It is a
 // plain toolbox button (same class/label rules), just with our own handler.
+const SYNC_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">' +
+  '<path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>' +
+  '</svg>';
+
+// Sync-all toggle at the very top of the right rail.
+function addSyncButton(list) {
+  let button = list.querySelector('.sync-button');
+  if (!button) {
+    button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'control-button sync-button';
+    button.innerHTML = SYNC_SVG;
+    button.addEventListener('click', () => setSyncAll(!syncAllEnabled()));
+    list.prepend(button);
+  }
+  const on = syncAllEnabled();
+  button.title = t('sync.title');
+  button.dataset.label = t('sync.label');
+  button.setAttribute('aria-label', t('sync.title'));
+  button.setAttribute('aria-pressed', on ? 'true' : 'false');
+  button.classList.toggle('sync-on', on);
+}
+
 function addSettingsButton(list) {
   let button = list.querySelector('.settings-button');
   if (!button) {
@@ -1564,39 +1607,83 @@ function messageOf(value) {
   return value instanceof Error ? value.message : String(value ?? '');
 }
 
-for (const button of document.querySelectorAll('[data-key]')) {
-  button.addEventListener('click', async () => {
-    const key = button.dataset.key;
-    const keyName = t(`key.${key}`);
-    try {
-      const res = await fetch(BRIDGE_URL, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ key }),
-      });
-      if (res.status === 503) {
-        setStatus('status.offline');
-        return;
-      }
-      if (res.status === 409) {
-        setStatus(deviceList.length > 1 ? 'device.multiple' : 'device.none', { count: deviceList.length });
-        return;
-      }
-      if (!res.ok) {
-        const detail = await res.json().catch(() => ({}));
-        setStatus('status.keyFailed', {
-          key: keyName,
-          code: res.status,
-          detail: detail.error ? ` — ${detail.error}` : '',
-        });
-        return;
-      }
-      setStatus('status.keySent', { key: keyName });
-    } catch (err) {
-      setStatus('status.bridgeDown', { error: messageOf(err) });
+async function sendKeyTo(serial, key) {
+  const keyName = t(`key.${key}`);
+  try {
+    const res = await fetch(BRIDGE_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key, serial }),
+    });
+    if (res.status === 503) {
+      setStatus('status.offline');
+      return;
     }
-  });
+    if (res.status === 409) {
+      setStatus(deviceList.length > 1 ? 'device.multiple' : 'device.none', { count: deviceList.length });
+      return;
+    }
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({}));
+      setStatus('status.keyFailed', {
+        key: keyName,
+        code: res.status,
+        detail: detail.error ? ` — ${detail.error}` : '',
+      });
+      return;
+    }
+    setStatus('status.keySent', { key: keyName });
+  } catch (err) {
+    setStatus('status.bridgeDown', { error: messageOf(err) });
+  }
 }
+
+// Sync on -> broadcast the key to every online phone; off -> focus phone only.
+async function sendSystemKey(key) {
+  if (syncAllEnabled()) {
+    for (const serial of connectedSerials()) {
+      await sendKeyTo(serial, key);
+    }
+    return;
+  }
+  await sendKeyTo(effectiveFocus(), key);
+}
+
+for (const button of document.querySelectorAll('[data-key]')) {
+  button.addEventListener('click', () => sendSystemKey(button.dataset.key));
+}
+
+// The engine's built-in rail drives pane A's stream by default. Re-route its six
+// system keys (fixed order: power, vol+, vol-, back, home, overview) through the
+// bridge so they follow the control focus instead of always hitting pane A.
+const RAIL_SYSTEM_KEYS = ['power', 'volume_up', 'volume_down', 'back', 'home', 'overview'];
+function railSystemKey(event) {
+  const list = event.target.closest?.('.control-buttons-list');
+  if (!list) return null;
+  const button = event.target.closest('button');
+  if (!button || !list.contains(button)) return null;
+  const offset = list.querySelector('.sync-button') ? 1 : 0;
+  const index = [...list.querySelectorAll('button')].indexOf(button) - offset;
+  return RAIL_SYSTEM_KEYS[index] ?? null;
+}
+// The engine's rail buttons dispatch keys on their own (pointer/mouse/click).
+// Swallow all three for the six system keys so a press is dispatched exactly
+// once -- through the bridge, to the focus phone (or all phones when syncing).
+// Without this a press fires twice (e.g. power toggles sleep+wake = no-op).
+for (const type of ['pointerdown', 'mousedown']) {
+  document.addEventListener(type, (event) => {
+    if (!railSystemKey(event)) return;
+    event.stopPropagation();
+    event.preventDefault();
+  }, true);
+}
+document.addEventListener('click', (event) => {
+  const key = railSystemKey(event);
+  if (!key) return;
+  event.stopPropagation();
+  event.preventDefault();
+  sendSystemKey(key);
+}, true);
 
 // ---------------------------------------------------------------------------
 // Chat. The configuration lives on the backend (/api/chat-config); this page
@@ -1971,11 +2058,36 @@ async function sendChatMessage() {
   let reasoningLength = 0;
   let hasDetail = false;
   try {
+    // Sync-all on: broadcast the message to every online phone (non-streaming)
+    // and show each phone's outcome as its own labelled section.
+    if (syncAllEnabled()) {
+      const res = await fetch(CHAT_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ message, lang, serials: connectedSerials() }),
+        signal: activeStreamController.signal,
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        appendTranscriptLine(stream.transcript, 'reply', chatErrorText(res, payload));
+        return;
+      }
+      for (const item of Array.isArray(payload.results) ? payload.results : []) {
+        const idx = paneIndex(item.serial);
+        const label = idx ? `手机${idx}` : (item.serial || '');
+        appendTranscriptLine(stream.transcript, 'reply', `【${label}】${item.reply ?? item.error ?? ''}`);
+        for (const step of Array.isArray(item.steps) ? item.steps : []) {
+          const name = step?.name ?? step?.tool ?? '';
+          if (name) appendTranscriptLine(stream.transcript, 'tool', name);
+        }
+      }
+      return;
+    }
     // lang carries the UI language so the backend answers in kind.
     const res = await fetch(CHAT_STREAM_URL, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ message, lang }),
+      body: JSON.stringify({ message, lang, serial: effectiveFocus() }),
       signal: activeStreamController.signal,
     });
     if (!res.ok || !res.body) {
@@ -2621,6 +2733,241 @@ function restartStream(statusKey = 'status.applying') {
   setTimeout(startStream, 250);
 }
 
+// ---------------------------------------------------------------------------
+// Multi-display: pane A (#stream, leftmost) mirrors the bridge's active serial;
+// every OTHER selectable phone gets its own pane to the right (dynamic, no cap).
+// Each extra pane is an independent stream (own container / handle / generation /
+// reconnect). One "control focus" decides which phone the nav bar and chat act
+// on; the focus is shown with a light/shadow cue (glow vs dim), never a hard ring.
+// ---------------------------------------------------------------------------
+const FOCUS_KEY = 'phoneLinkFocus';
+const streamRowEl = document.getElementById('stream-row');
+const extraPanes = new Map(); // serial -> pane record
+let focusSerial = null;
+try {
+  const saved = localStorage.getItem(FOCUS_KEY);
+  if (typeof saved === 'string' && saved) focusSerial = saved;
+} catch {
+  focusSerial = null;
+}
+
+function connectedSerials() {
+  return (deviceList || []).filter((d) => d && d.selectable).map((d) => d.serial);
+}
+
+// Left-to-right positional name: pane A (#stream, leftmost) is 手机1, then each
+// extra pane in DOM order is 手机2, 手机3, ... (position, not device-list order).
+function paneIndex(serial) {
+  if (!serial) return null;
+  if (serial === DEVICE_ID) return 1;
+  const extras = [...streamRowEl.querySelectorAll(':scope > .pane-extra')];
+  const i = extras.findIndex((el) => el.dataset.serial === serial);
+  return i >= 0 ? i + 2 : null;
+}
+
+function effectiveFocus() {
+  const online = connectedSerials();
+  if (focusSerial && online.includes(focusSerial)) return focusSerial;
+  return DEVICE_ID || online[0] || null;
+}
+
+function setFocus(serial, { persist = true } = {}) {
+  focusSerial = serial || null;
+  if (persist && focusSerial) {
+    try { localStorage.setItem(FOCUS_KEY, focusSerial); } catch { /* ignore */ }
+  }
+  applyFocusClasses();
+  applyDowngrade();
+  renderDeviceButton();
+}
+
+// Sync-all toggle: when on, every screen is "active" (flowing light + receives
+// broadcast control); when off, only the focus screen is active.
+const SYNC_ALL_KEY = 'phoneLinkSyncAll';
+function syncAllEnabled() {
+  try { return localStorage.getItem(SYNC_ALL_KEY) === '1'; } catch { return false; }
+}
+function setSyncAll(on) {
+  try { localStorage.setItem(SYNC_ALL_KEY, on ? '1' : '0'); } catch { /* ignore */ }
+  renderSyncState();
+  applyFocusClasses();
+}
+function renderSyncState() {
+  const on = syncAllEnabled();
+  for (const button of document.querySelectorAll('.sync-button')) {
+    button.setAttribute('aria-pressed', on ? 'true' : 'false');
+    button.classList.toggle('sync-on', on);
+  }
+  const badge = document.getElementById('sync-badge');
+  if (badge) {
+    badge.hidden = !on;
+    badge.textContent = t('sync.badge');
+  }
+}
+
+// Flowing-light cue: active panes get the sweep; inactive sit in shadow.
+function applyFocusClasses() {
+  const focus = effectiveFocus();
+  const all = syncAllEnabled();
+  const panes = [streamEl, ...[...extraPanes.values()].map((p) => p.el)];
+  for (const el of panes) {
+    const serial = el.dataset.serial || null;
+    const active = all || (serial !== null && serial === focus);
+    el.classList.toggle('pane-active', active);
+    el.classList.toggle('pane-dimmed', !all && focus !== null && !active);
+  }
+}
+
+function ensurePaneLabel(el) {
+  let label = el.querySelector(':scope > .pane-label');
+  if (!label) {
+    label = document.createElement('div');
+    label.className = 'pane-label';
+    el.append(label);
+  }
+  return label;
+}
+
+function paintPaneLabel(el, serial) {
+  const label = ensurePaneLabel(el);
+  const idx = serial ? paneIndex(serial) : null;
+  const dev = serial ? deviceList.find((d) => d.serial === serial) : null;
+  label.textContent = idx === null ? '' : `手机${idx}${dev && dev.model ? ` · ${dev.model}` : ''}`;
+  label.hidden = idx === null;
+}
+
+// Non-focused panes drop to the lowest settings once more than two are shown.
+function downgradeActive(pane) {
+  return connectedSerials().length > 2 && pane.serial !== effectiveFocus();
+}
+
+function paneOptions(pane) {
+  const size = ladder[Math.min(pane.attempts, ladder.length - 1)];
+  const options = buildStreamOptions(settings, size);
+  options.audio = false; // extra panes are display-only; don't stack phone audio
+  if (downgradeActive(pane)) {
+    options.maxFps = Math.min(options.maxFps ?? 30, 15);
+    options.bitrate = Math.min(options.bitrate ?? 8000000, 2000000);
+    options.maxSize = ladder[ladder.length - 1];
+  }
+  return { options, size };
+}
+
+function startPane(pane) {
+  if (!pane.serial || !window.WsScrcpy) return;
+  const gen = ++pane.generation;
+  const { options, size } = paneOptions(pane);
+  pane.attempts += 1;
+  options.onConnect = (info) => {
+    if (gen !== pane.generation) return;
+    fitStreamCanvas(info, pane.el);
+    if (isDegradedStream(info?.resolution, size) && pane.attempts < ladder.length) {
+      stopPane(pane);
+      pane.startTimer = setTimeout(() => startPane(pane), RETRY_DELAY_MS);
+    }
+  };
+  options.onDisconnect = () => {
+    if (gen !== pane.generation) return;
+    clearTimeout(pane.reconnectTimer);
+    pane.reconnectTimer = setTimeout(() => {
+      if (gen === pane.generation && extraPanes.get(pane.serial) === pane) startPane(pane);
+    }, Math.min(pane.attempts, 3) * 1000);
+  };
+  options.onResize = (info) => {
+    if (gen !== pane.generation) return;
+    requestAnimationFrame(() => fitStreamCanvas(info, pane.el));
+  };
+  try {
+    pane.handle = window.WsScrcpy.startStream(pane.el, pane.serial, options);
+  } catch {
+    // Container still flagged active or the engine is busy; sync retries.
+  }
+}
+
+function stopPane(pane) {
+  pane.generation += 1;
+  clearTimeout(pane.startTimer);
+  pane.startTimer = null;
+  clearTimeout(pane.reconnectTimer);
+  pane.reconnectTimer = null;
+  try {
+    pane.handle?.stop();
+  } catch {
+    // The session may already be gone.
+  }
+  pane.handle = null;
+}
+
+// Restart extra panes whose downgrade eligibility changed (focus / count moved).
+function applyDowngrade() {
+  for (const pane of extraPanes.values()) {
+    const now = downgradeActive(pane);
+    if (pane.downgraded !== now) {
+      pane.downgraded = now;
+      stopPane(pane);
+      pane.attempts = 0;
+      startPane(pane);
+    }
+  }
+}
+
+// Keep the pane set in step with the device list: one pane per selectable phone
+// besides pane A, added/removed live, renumbered left-to-right.
+function syncExtraPanes() {
+  const others = connectedSerials().filter((s) => s !== DEVICE_ID);
+  for (const [serial, pane] of [...extraPanes]) {
+    if (!others.includes(serial)) {
+      stopPane(pane);
+      pane.el.remove();
+      extraPanes.delete(serial);
+    }
+  }
+  for (const serial of others) {
+    if (extraPanes.has(serial)) continue;
+    const el = document.createElement('div');
+    el.className = 'pane-extra';
+    el.dataset.serial = serial;
+    streamRowEl.append(el);
+    el.addEventListener('pointerdown', (event) => {
+      if (isControlChrome(event.target)) return;
+      setFocus(serial, { persist: false });
+    });
+    const pane = {
+      el, serial, handle: null, generation: 0, attempts: 0,
+      reconnectTimer: null, startTimer: null, downgraded: false,
+    };
+    extraPanes.set(serial, pane);
+    new MutationObserver(() => fitStreamCanvas(null, pane.el)).observe(el, {
+      attributes: true,
+      attributeFilter: ['width', 'height'],
+    });
+    startPane(pane);
+  }
+  relabelPanes();
+  applyFocusClasses();
+  applyDowngrade();
+  renderDeviceButton();
+}
+
+function relabelPanes() {
+  streamEl.dataset.serial = DEVICE_ID || '';
+  paintPaneLabel(streamEl, DEVICE_ID);
+  for (const pane of extraPanes.values()) paintPaneLabel(pane.el, pane.serial);
+}
+
+// Clicking UI chrome (the engine rail, buttons, labels) must not steal the
+// control focus -- only touching the actual picture should.
+function isControlChrome(target) {
+  return !!(target && target.closest && target.closest(
+    '.control-buttons-list, button, input, select, textarea, a, .pane-label',
+  ));
+}
+
+streamEl.addEventListener('pointerdown', (event) => {
+  if (isControlChrome(event.target)) return;
+  setFocus(DEVICE_ID, { persist: false });
+});
+
 function applySettings() {
   settings = saveSettings(localStorage, readSettingsForm());
   applyAudioVolume();
@@ -2628,6 +2975,13 @@ function applySettings() {
   applyLanguage();
   closeSettings();
   restartStream();
+  // Extra panes always rebuild their stream options from the new settings.
+  for (const pane of extraPanes.values()) {
+    pane.downgraded = false;
+    stopPane(pane);
+    pane.attempts = 0;
+    startPane(pane);
+  }
 }
 
 deviceButton?.addEventListener('click', openDevicePicker);
@@ -2661,7 +3015,10 @@ async function boot() {
   // polls share DEVICE_ID, so only one of them can restart the stream.
   await refreshBridgeHealth({ restartOnChange: false });
   await refreshDevices();
+  syncExtraPanes();
+  renderSyncState();
   setInterval(pollDevices, DEVICE_POLL_MS);
+  setInterval(syncExtraPanes, DEVICE_POLL_MS);
   // refreshDevices schedules its own guarded start when it picks a device.
   // Fall back to a direct start only when no start was scheduled.
   if (!startTimer && DEVICE_ID) {
