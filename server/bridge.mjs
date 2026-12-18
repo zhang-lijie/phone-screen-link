@@ -22,6 +22,7 @@ const PREFLIGHT_METHODS = {
   '/api/devices': 'GET, OPTIONS',
   '/api/devices/select': 'POST, OPTIONS',
   '/keyevent': 'POST, OPTIONS',
+  '/api/screenshot': 'POST, OPTIONS',
   '/chat': 'POST, OPTIONS',
   '/chat/stream': 'POST, OPTIONS',
   '/api/chat-screen': 'POST, OPTIONS',
@@ -399,6 +400,27 @@ export function createBridge({
     await adb.keyEvent(key, serial);
     sendJson(res, 200, { ok: true });
   }
+  async function handleScreenshot(req, res) {
+    const body = await readJsonBody(req, res);
+    if (bodyError(res, body)) return;
+    const serial = await resolveTargetSerial(res, body?.serial);
+    if (!serial) return;
+    if (!(await adb.isOnline(serial))) {
+      sendJson(res, 503, { error: 'device offline' });
+      return;
+    }
+    try {
+      const png = await adb.screenshot(serial);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      res.writeHead(200, {
+        'content-type': 'image/png',
+        'content-disposition': `attachment; filename="screenshot-${serial.slice(-4)}-${stamp}.png"`,
+      });
+      res.end(png);
+    } catch (err) {
+      sendJson(res, 502, { error: err instanceof Error ? err.message : 'screenshot failed' });
+    }
+  }
   async function handleChatStream(req, res) {
     const body = await readJsonBody(req, res);
     if (bodyError(res, body)) return;
@@ -654,6 +676,7 @@ export function createBridge({
     ['POST /api/wireless/legacy', handleWirelessLegacy],
     ['POST /api/wireless/usb', handleWirelessUsb],
     ['POST /keyevent', handleKeyevent],
+    ['POST /api/screenshot', handleScreenshot],
     ['POST /chat/stream', handleChatStream],
     ['POST /chat', handleChat],
     ['POST /api/chat-screen', handleChatScreen],

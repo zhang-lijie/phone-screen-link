@@ -249,6 +249,7 @@ function setFullscreen(active) {
   const label = t(active ? 'fullscreen.exit' : 'fullscreen.enter');
   fullscreenToggle.title = label;
   fullscreenToggle.setAttribute('aria-label', label);
+  applyFullscreenTarget();
 }
 
 fullscreenToggle.addEventListener('click', () => {
@@ -279,7 +280,11 @@ browserFullscreenToggle.addEventListener('click', async () => {
     setStatus('status.fullscreenFailed');
   }
 });
-document.addEventListener('fullscreenchange', updateBrowserFullscreenLabel);
+document.addEventListener('fullscreenchange', () => {
+  document.body.classList.toggle('browser-fullscreen', Boolean(document.fullscreenElement));
+  updateBrowserFullscreenLabel();
+  applyFullscreenTarget();
+});
 
 // Resize the browser window to match the stream's orientation. Only works in
 // environments that allow scripted window resizing (app mode / script-opened
@@ -345,13 +350,23 @@ function handleStreamOrientation(info) {
 
 // Phone audio plays in the browser via the engine's AudioPlayer; its volume is
 // a browser-local setting (0..100) applied immediately, no stream restart.
+// Only the FOCUS pane is audible: every stream keeps its audio track and
+// non-focus panes are muted by volume, so switching focus never restarts a
+// stream. routePaneAudio is installed once the multi-display section (which
+// knows the panes and the focus) has initialized.
+let routePaneAudio = null;
 function applyAudioVolume() {
+  if (routePaneAudio) {
+    routePaneAudio();
+    return;
+  }
   const v = Math.max(0, Math.min(1, Number(settings.volume ?? 100) / 100));
-  window.phoneLinkHandle?.setAudioVolume?.(v);
+  window.phoneLinkHandle?.setAudioVolume?.(settings.audio ? v : 0);
 }
 document.getElementById('set-volume').addEventListener('input', (event) => {
-  const v = Number(event.target.value);
-  window.phoneLinkHandle?.setAudioVolume?.(v / 100);
+  const v = Number(event.target.value) / 100;
+  if (routePaneAudio) routePaneAudio(v);
+  else window.phoneLinkHandle?.setAudioVolume?.(v);
 });
 
 function readSettingsForm() {
@@ -777,6 +792,8 @@ function labelToolbox() {
   addSyncButton(list);
   addSettingsButton(list);
   addWirelessButton(list);
+  // After wireless: the pair sits below the WIFI button.
+  addFullscreenButtons(list);
 }
 
 // The engine emits the stats toggle before the touch/D-pad toggle. Put touch
@@ -902,7 +919,7 @@ const SYNC_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="t
   '<path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>' +
   '</svg>';
 
-// Sync-all toggle at the very top of the right rail.
+// Sync-all toggle at the very top of the tool rail.
 function addSyncButton(list) {
   let button = list.querySelector('.sync-button');
   if (!button) {
@@ -919,6 +936,21 @@ function addSyncButton(list) {
   button.setAttribute('aria-label', t('sync.title'));
   button.setAttribute('aria-pressed', on ? 'true' : 'false');
   button.classList.toggle('sync-on', on);
+}
+
+// The window/browser fullscreen toggles belong in the rail (now on the left),
+// right below the wireless button. They keep their ids and listeners.
+function addFullscreenButtons(list) {
+  const wireless = list.querySelector('.wireless-button');
+  let anchor = wireless;
+  for (const id of ['fullscreen-toggle', 'browser-fullscreen-toggle']) {
+    const button = document.getElementById(id);
+    if (!button) continue;
+    button.classList.add('rail-fullscreen');
+    if (!list.contains(button)) list.insertBefore(button, anchor ? anchor.nextSibling : list.firstChild);
+    button.hidden = false;
+    anchor = button;
+  }
 }
 
 function addSettingsButton(list) {
@@ -1689,40 +1721,91 @@ async function sendSystemKey(key) {
   await sendKeyTo(effectiveFocus(), key);
 }
 
+// Capture the FOCUS phone (or every phone while syncing) instead of letting the
+// engine's built-in screenshot grab pane A only.
+async function takeFocusScreenshot() {
+  const targets = syncAllEnabled() ? connectedSerials() : [effectiveFocus()].filter(Boolean);
+  if (!targets.length) {
+    setStatus(deviceList.length > 1 ? 'device.multiple' : 'device.none', { count: deviceList.length });
+    return;
+  }
+  for (const serial of targets) {
+    try {
+      const res = await fetch(`${BRIDGE_BASE}/api/screenshot`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ serial }),
+      });
+      if (res.status === 503) {
+        setStatus('status.offline');
+        return;
+      }
+      if (!res.ok) {
+        const detail = await res.json().catch(() => ({}));
+        setStatus('status.shotFailed', { code: res.status, detail: detail.error ? ` — ${detail.error}` : '' });
+        return;
+      }
+      const blob = await res.blob();
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `screenshot-${String(serial).slice(-4)}-${stamp}.png`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setStatus('status.shotSaved');
+    } catch (err) {
+      setStatus('status.bridgeDown', { error: messageOf(err) });
+      return;
+    }
+  }
+}
+
 for (const button of document.querySelectorAll('[data-key]')) {
   button.addEventListener('click', () => sendSystemKey(button.dataset.key));
 }
 
 // The engine's built-in rail drives pane A's stream by default. Re-route its six
-// system keys (fixed order: power, vol+, vol-, back, home, overview) through the
-// bridge so they follow the control focus instead of always hitting pane A.
+// system keys (fixed order: power, vol+, vol-, back, home, overview) and its
+// screenshot button through the bridge so they follow the control focus
+// instead of always hitting pane A.
 const RAIL_SYSTEM_KEYS = ['power', 'volume_up', 'volume_down', 'back', 'home', 'overview'];
-function railSystemKey(event) {
+function railAction(event) {
   const list = event.target.closest?.('.control-buttons-list');
   if (!list) return null;
   const button = event.target.closest('button');
   if (!button || !list.contains(button)) return null;
-  const offset = list.querySelector('.sync-button') ? 1 : 0;
-  const index = [...list.querySelectorAll('button')].indexOf(button) - offset;
-  return RAIL_SYSTEM_KEYS[index] ?? null;
+  const label = button.getAttribute('data-label');
+  const title = button.getAttribute('title');
+  if (label === t('tool.shot') || title === 'Take screenshot' || title === '截屏') {
+    return { type: 'shot' };
+  }
+  const engineButtons = [...list.querySelectorAll('button')].filter((b) =>
+    !b.classList.contains('sync-button') && !b.classList.contains('rail-fullscreen'));
+  const index = engineButtons.indexOf(button);
+  const key = RAIL_SYSTEM_KEYS[index];
+  return key ? { type: 'key', key } : null;
 }
-// The engine's rail buttons dispatch keys on their own (pointer/mouse/click).
-// Swallow all three for the six system keys so a press is dispatched exactly
-// once -- through the bridge, to the focus phone (or all phones when syncing).
-// Without this a press fires twice (e.g. power toggles sleep+wake = no-op).
+// The engine's rail buttons dispatch on their own (pointer/mouse/click).
+// Swallow all three for the routed buttons so a press is dispatched exactly
+// once -- through the bridge. Without this a press fires twice (e.g. power
+// toggles sleep+wake = no-op).
 for (const type of ['pointerdown', 'mousedown']) {
   document.addEventListener(type, (event) => {
-    if (!railSystemKey(event)) return;
+    if (!railAction(event)) return;
     event.stopPropagation();
     event.preventDefault();
   }, true);
 }
 document.addEventListener('click', (event) => {
-  const key = railSystemKey(event);
-  if (!key) return;
+  const action = railAction(event);
+  if (!action) return;
   event.stopPropagation();
   event.preventDefault();
-  sendSystemKey(key);
+  if (action.type === 'shot') takeFocusScreenshot();
+  else sendSystemKey(action.key);
 }, true);
 
 // ---------------------------------------------------------------------------
@@ -2819,6 +2902,51 @@ function setFocus(serial, { persist = true } = {}) {
   applyFocusClasses();
   applyDowngrade();
   renderDeviceButton();
+  applyPaneAudioVolumes();
+  applyFullscreenTarget();
+}
+
+// Only the focus phone is audible. Every pane keeps its audio track (see
+// paneOptions); the others are muted by volume so focus changes are instant.
+// `overrideLevel` previews a new browser volume before settings are applied.
+function applyPaneAudioVolumes(overrideLevel) {
+  const v = Math.max(0, Math.min(1, Number(settings.volume ?? 100) / 100));
+  const level = overrideLevel ?? (settings.audio ? v : 0);
+  const focus = effectiveFocus();
+  const route = (handle, serial) => {
+    try {
+      handle?.setAudioVolume?.(serial && serial === focus ? level : 0);
+    } catch {
+      // The stream may already be gone.
+    }
+  };
+  route(window.phoneLinkHandle, DEVICE_ID);
+  for (const pane of extraPanes.values()) route(pane.handle, pane.serial);
+}
+routePaneAudio = applyPaneAudioVolumes;
+
+// Both fullscreen modes follow the control focus: the focused phone's pane
+// fills the viewport (the others stay behind its opaque background) and the
+// tool rail is kept fixed on the left so fullscreen can always be exited.
+function applyFullscreenTarget() {
+  const active = document.body.classList.contains('screen-fullscreen')
+    || document.body.classList.contains('browser-fullscreen');
+  const focus = effectiveFocus();
+  const panes = [streamEl, ...[...extraPanes.values()].map((p) => p.el)];
+  let matched = false;
+  for (const el of panes) {
+    const serial = el.dataset.serial || null;
+    const target = active && serial !== null && serial === focus;
+    el.classList.toggle('pane-fullscreen', target);
+    if (target) {
+      matched = true;
+      // The viewport-sized container changes the picture's available area;
+      // refit the canvas (and the glow overlay) once layout settles.
+      requestAnimationFrame(() => fitStreamCanvas(null, el));
+    }
+  }
+  // No focus yet (or a serial without a pane): fall back to the main pane.
+  if (active && !matched) streamEl.classList.add('pane-fullscreen');
 }
 
 // Sync-all toggle: when on, every screen is "active" (flowing light + receives
@@ -2884,7 +3012,6 @@ function downgradeActive(pane) {
 function paneOptions(pane) {
   const size = ladder[Math.min(pane.attempts, ladder.length - 1)];
   const options = buildStreamOptions(settings, size);
-  options.audio = false; // extra panes are display-only; don't stack phone audio
   if (downgradeActive(pane)) {
     options.maxFps = Math.min(options.maxFps ?? 30, 15);
     options.bitrate = Math.min(options.bitrate ?? 8000000, 2000000);
@@ -2901,6 +3028,7 @@ function startPane(pane) {
   options.onConnect = (info) => {
     if (gen !== pane.generation) return;
     fitStreamCanvas(info, pane.el);
+    applyPaneAudioVolumes();
     if (isDegradedStream(info?.resolution, size) && pane.attempts < ladder.length) {
       stopPane(pane);
       pane.startTimer = setTimeout(() => startPane(pane), RETRY_DELAY_MS);
@@ -2919,6 +3047,7 @@ function startPane(pane) {
   };
   try {
     pane.handle = window.WsScrcpy.startStream(pane.el, pane.serial, options);
+    applyPaneAudioVolumes();
   } catch {
     // Container still flagged active or the engine is busy; sync retries.
   }
@@ -2986,6 +3115,8 @@ function syncExtraPanes() {
   relabelPanes();
   applyFocusClasses();
   applyDowngrade();
+  applyPaneAudioVolumes();
+  applyFullscreenTarget();
   renderDeviceButton();
 }
 

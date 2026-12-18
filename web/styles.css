@@ -119,16 +119,16 @@ body {
 }
 
 .browser-fullscreen-toggle {
-  left: auto;
-  right: calc(2.75rem * var(--rail-scale, 1) + 10px);
   flex-shrink: 0;
 }
 
-body.screen-fullscreen .browser-fullscreen-toggle {
-  right: 10px;
-}
+/* The fullscreen toggles are ordinary rail buttons now (control-button). */
 
-body.screen-fullscreen #stream {
+/* Both fullscreen modes fill the viewport with the FOCUS pane. The other
+   panes stay behind its opaque background; the rail is pinned above it so
+   fullscreen can always be exited. Chat-docked keeps its split layout. */
+body.screen-fullscreen:not(.chat-docked) .pane-fullscreen,
+body.browser-fullscreen:not(.chat-docked) .pane-fullscreen {
   position: fixed;
   inset: 0;
   z-index: 40;
@@ -136,8 +136,16 @@ body.screen-fullscreen #stream {
   background: #000;
 }
 
-body.screen-fullscreen #stream .control-buttons-list {
-  display: none;
+body.screen-fullscreen:not(.chat-docked) #stream .control-buttons-list,
+body.browser-fullscreen:not(.chat-docked) #stream .control-buttons-list {
+  position: fixed;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 41;
+  /* block keeps the engine's vertical button stack; flex would overlap them */
+  display: block;
+  background: #000;
 }
 
 #stream .device-view,
@@ -264,7 +272,7 @@ body.screen-fullscreen #stream .control-buttons-list {
 /* Positional name tag on each pane (手机1 / 手机2 / ...), left-to-right. */
 .pane-label {
   position: absolute;
-  top: 10px;
+  bottom: 10px;
   left: 14px;
   z-index: 6;
   pointer-events: none;
@@ -786,7 +794,8 @@ body.wireless-open #stream .control-button.wireless-button:hover > svg {
 .settings-overlay {
   position: fixed;
   inset: 0;
-  z-index: 20;
+  /* Above the fullscreen picture (40) and its pinned rail (41). */
+  z-index: 50;
   display: grid;
   place-items: center;
   padding: 16px;

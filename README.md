@@ -455,7 +455,7 @@ npm run build
   选择经控制桥 `POST /api/devices/select` 调用 `adb.setConnection()`，只改运行时的活动序列号（ghost、按键、聊天都跟随 `adb.getSerial()`），不写后端状态文件，也不需要重启服务。
 - **adb 路径**：默认依次使用 `PHONE_ADB`、`engine/dependencies/adb/adb`（引擎自带）、`PATH` 里的 `adb`；前两个由启动脚本和引擎自动维护，一般不用设置。
 - **设备必须支持 ADB**：本项目基于 ADB/scrcpy，只认 ADB 设备。华为 HDC 模式（`lsusb` 显示 `HDC Device`、USB ID `12d1:1101`）或纯血鸿蒙设备无法连接，需在手机开发者选项开启 **USB 调试（ADB）** 并切到传输文件（MTP）模式；纯鸿蒙 NEXT 无 ADB，不适用本方案。
-- **端口**：引擎默认 `8000`，控制桥 `8100`（`/health`、`/api/devices`、`/api/devices/select`、`/keyevent`、`/chat`、`/api/wireless*`、`/api/chat-config` 共用）。可用 `ENGINE_PORT=<端口> npm start` 更改引擎端口；
+- **端口**：引擎默认 `8000`，控制桥 `8100`（`/health`、`/api/devices`、`/api/devices/select`、`/keyevent`、`/api/screenshot`、`/chat`、`/api/wireless*`、`/api/chat-config` 共用）。可用 `ENGINE_PORT=<端口> npm start` 更改引擎端口；
   启动脚本会同步设置引擎端口、就绪检查地址和控制桥的 Origin 白名单。手机无线 ADB 的配对端口和连接端口由手机动态分配，见上文，不是这两个本机端口。
 - **USB / 无线策略**：USB 模式在启动时及每 5 秒断开遗留 Wi‑Fi ADB `192.168.3.123:5555`；应用内配对成功后切到无线模式，
   本项目的连接维护停止 USB 设备枚举，只对保存的无线地址做状态检查和重连。点「切回 USB」恢复 USB 策略。

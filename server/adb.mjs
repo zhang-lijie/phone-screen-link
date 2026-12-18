@@ -374,6 +374,18 @@ export function createAdb(runner = defaultRunner, {
       await runner(['-s', serial, 'shell', 'input', 'keyevent', String(KEY_CODES[key])]);
     },
 
+    // Full-screen PNG capture. exec-out keeps the bytes binary (no pty CRLF
+    // translation), and encoding: 'buffer' keeps the utf8 default from
+    // corrupting the image.
+    async screenshot(serial = activeSerial) {
+      const { stdout } = await execFileAsync(resolveAdbCommand(), ['-s', serial, 'exec-out', 'screencap', '-p'], {
+        timeout: 10_000,
+        maxBuffer: ADB_MAX_BUFFER,
+        encoding: 'buffer',
+      });
+      return stdout;
+    },
+
     async isOnline(serial = activeSerial) {
       // A call for the active wireless endpoint must use get-state, not the
       // USB-only `devices` list. An explicit override addresses a USB device.
