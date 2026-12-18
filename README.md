@@ -46,7 +46,7 @@ v0.5.13，Home / Back / 音量 / 电源等按键走一条轻量 ADB 控制桥。
 | [ghost-in-the-droid](https://pypi.org/project/ghost-in-the-droid/) | 未固定：`uvx` 在运行时解析最新版 | https://github.com/ghost-in-the-droid/android-agent | **MIT** | 聊天 agent 的设备工具层：以 stdio MCP server 暴露手机工具（66 个，本项目只取白名单子集） |
 | [@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/typescript-sdk) | ^1.32.2 | npm | **MIT** | Node 侧 MCP client（`StdioClientTransport` + `Client`），唯一的运行时 npm 依赖 |
 
-- 引擎代码**不包含在本仓库中**：`npm run setup` 从上述上游仓库克隆到 `engine/`，它独立遵循上游的 GPL-3.0 许可证；本仓库只提交我们自己的封装代码。
+- 引擎源码**已入库**于 `engine/`（上游 ws-scrcpy-web v0.5.13 源码 + 我们的补丁，见 `engine/UPSTREAM.md` / `engine/PATCHES.md`），独立遵循上游的 GPL-3.0 许可证；本仓库其余代码为 MIT。
 - ghost 代码**同样不入库**：`scripts/start.mjs` 用 `uvx --from ghost-in-the-droid android-agent-mcp` 把它作为 stdio 子进程拉起，agent 循环、模型调用与白名单校验全在本仓库的 Node 侧。
 - 本项目的改动限于：把 HTTP 服务限制为只监听 `127.0.0.1`（修改 `src/server/services/HttpServer.ts` 的 `server.listen`），以及用自定义的 `index.html` / `app.js` / `styles.css` 替换引擎根页面。投屏协议实现本身没有改动。
 - 引擎运行时还依赖上游的 scrcpy-server 等组件，它们的版权与许可证同样属于各自上游项目。
@@ -340,7 +340,7 @@ CORS 只拦「读响应」，恶意网页仍能发出免预检的简单请求（
 浏览器 (http://127.0.0.1:8000)
 ├── web/               自定义页面：设置面板、无线双模式面板、聊天面板、状态栏、对引擎工具栏的包装
 │   └── shared/keys.mjs  浏览器与 Node 共用的按键码、设置校验、分辨率策略、语言包
-├── engine/             ws-scrcpy-web v0.5.13（由 npm run setup 拉取，不入库）
+├── engine/             ws-scrcpy-web v0.5.13 源码（已入库，GPL-3.0；构建产物不入库）
 │   ├── HTTP :8000     仅绑定 127.0.0.1，提供页面与 WebSocket
 │   └── scrcpy-server  视频/音频流 + 触摸/滚轮/剪贴板控制通道
 └── control bridge     http://127.0.0.1:8100
@@ -366,7 +366,7 @@ CORS 只拦「读响应」，恶意网页仍能发出免预检的简单请求（
 一键安装（见顶部）启动后会在 `http://127.0.0.1:<随机端口>/` 打开本地网页向导，分四步：
 
 1. **环境检测**：检查 git / npm / Node / python3 / `uvx`（聊天用）/ 系统 adb，以及 8000、8100 端口是否被占用；缺什么给明确提示，不自动装系统包。
-2. **安装依赖**：后台执行 `npm install` 与 `npm run setup`（克隆并构建 GPL 引擎）；引擎已构建时 setup 会跳过。
+2. **安装依赖**：后台执行 `npm install` 与 `npm run setup`（构建已入库的 GPL 引擎）；引擎已构建时 setup 会跳过。
 3. **聊天配置**（可选）：填模型地址、模型名、API Key、设备序列号；留空保留已存值；API Key 只写本机 `state/chat.json`（0600），不回显也不进日志。
 4. **启动**：带序列号启动应用，服务就绪即可点「打开浏览器」进入投屏页；手机未连接时提示等待，不误报失败。
 
@@ -388,7 +388,7 @@ CORS 只拦「读响应」，恶意网页仍能发出免预检的简单请求（
 ### 安装与运行
 
 ```sh
-npm run setup   # 首次运行：克隆并构建固定版本引擎，打上仅监听 127.0.0.1 的补丁（已构建则跳过）
+npm run setup   # 首次运行：安装依赖并构建已入库的引擎，校验补丁（已构建则跳过）
 npm start       # 复制 web/ 资源、启动引擎、控制桥与 ghost MCP 子进程
 npm run stop    # 停止当前项目的启动进程；先 SIGTERM，必要时 SIGKILL
 npm test        # 运行全部 node 单元测试
@@ -411,33 +411,28 @@ npm run setup
 
 `scripts/setup.mjs` 会依次执行以下步骤，全部在项目根目录完成：
 
-1. 用 `git clone --depth 1 --branch v0.5.13` 把上游仓库克隆到 `engine/`；
-2. 在 `engine/` 中运行 `npm install` 安装依赖；
-3. 打上 loopback 补丁：把 `src/server/services/HttpServer.ts` 中的 `server.listen(port, () => {`
-   改为 `server.listen(port, '127.0.0.1', () => {`，保证 HTTP 只监听本机；若上游代码结构变化导致匹配不到，脚本会直接报错而不是静默跳过；
-4. 运行 `npm run stage-seed`，把 `scrcpy-server`、node-pty 等预置依赖落到 `engine/` 下；`adb` 不在此步，由引擎首次启动时自动下载到 `engine/dependencies/adb/`（启动脚本会等待它出现，不再因此直接退出）；
-5. 运行 `npm run build` 生成 `engine/dist/index.js`。
+1. 在已入库的 `engine/` 中运行 `npm install` 安装依赖；
+2. 校验并补齐我们的补丁（loopback 监听、滚轮倍率、键盘焦点、音频、resize、macOS 支持等，见 `engine/PATCHES.md`）；补丁是幂等的，已打过会跳过，上游结构变化导致锚点失配会直接报错而不是静默跳过；
+3. 运行 `npm run stage-seed`，把 `scrcpy-server`、node-pty 等预置依赖落到 `engine/` 下；`adb` 不在此步，由引擎首次启动时自动下载到 `engine/dependencies/adb/`（启动脚本会等待它出现，不再因此直接退出）；
+4. 运行 `npm run build` 生成 `engine/dist/index.js`。
 
-该命令是**幂等**的：检测到 `engine/dist/index.js` 已存在就跳过，不会重复克隆或覆盖已有构建。
+该命令是**幂等**的：检测到 `engine/dist/index.js` 已存在就跳过，不会覆盖已有构建。
 
 ### 手动安装 / 调试引擎
 
-需要自定义引擎版本或排查安装问题时，可按上面的顺序手工执行：
+引擎源码已在本仓库 `engine/` 中，不需要也无法再"克隆"它；只需：
 
 ```sh
-git clone --depth 1 --branch v0.5.13 \
-  https://github.com/bilbospocketses/ws-scrcpy-web.git engine
 cd engine
 npm install
-# 编辑 src/server/services/HttpServer.ts：server.listen(port, '127.0.0.1', () => {
 npm run stage-seed
 npm run build
 ```
 
 注意：
 
-- 若跳过 loopback 补丁，引擎会监听所有网卡，不符合本项目的本机安全边界；`scripts/start.mjs` 仍按 `127.0.0.1:8000` 访问。
-- 升级引擎版本时修改 `scripts/setup.mjs` 中的 `ENGINE_TAG`，删除 `engine/` 后重新运行 `npm run setup`，再重启 `npm start`。
+- 不要跳过 setup 的补丁步骤：loopback 补丁保证引擎只监听本机，否则会监听所有网卡，不符合本项目的安全边界；`scripts/start.mjs` 仍按 `127.0.0.1:8000` 访问。
+- 升级引擎版本：按 `engine/UPSTREAM.md` 的流程合并上游新 tag，更新 `UPSTREAM.md` 与 `scripts/setup.mjs` 中的 `ENGINE_TAG`，重新运行 `npm run setup`，再重启 `npm start`。
 - 引擎启动时会尝试下载**可选**的 node-pty 预编译包。在需要代理的网络环境中，Node 的 `fetch` 默认不读取 `HTTP(S)_PROXY`，`scripts/start.mjs` 检测到代理变量后会自动传入 `NODE_USE_ENV_PROXY=1` 和 `--use-system-ca`，避免因此卡住启动。
 
 ### 自定义页面如何进入引擎
@@ -513,7 +508,7 @@ npm run build
 - **无线调试要求**：配对模式仅支持 Android 11+；不提供配对码弹窗的设备可用传统 5555 模式（需在 USB 在线时由用户点击开启 TCP 模式）。电脑与手机需在同一局域网。配对端口仍需手机打开配对码弹窗后由 mDNS 公布，自动获取不会读取配对码。传统模式未加密、无认证，仅限可信局域网。无线真机完整冒烟尚未执行，不能把自动化测试当作配对/拔线/重连/切回 USB 已通过。
 - **浏览器明文保存配对表单**：为满足刷新后回填的需求，配对码会明文保存在 `localStorage`；这是明确的安全取舍，共享环境应及时清除，详见[浏览器存储与安全](#浏览器存储与安全)。
 - **无守护进程**：刻意不引入 supervisor，由启动脚本自己处理清理。
-- **引擎许可**：`engine/` 是 GPLv3 的第三方项目，由 `npm run setup` 单独拉取，未提交到本仓库；详见「开源组件声明」与「引擎安装」。
+- **引擎许可**：`engine/` 是 GPLv3 的第三方项目（ws-scrcpy-web v0.5.13，源码已入库并带我们的补丁，见 `engine/UPSTREAM.md`）；本仓库其余代码为 MIT。分发含引擎的成品时需履行 GPL 的源码提供义务。详见「开源组件声明」与「引擎安装」。
 - **聊天每条消息无状态**：面板保留历史气泡，但模型只看到当前这句（`/chat` 契约里没有历史字段），所以「再点一下它左边的」这类追问不会被理解成上一轮的延续，见[本版本没有做的](#本版本没有做的)。
 - **聊天依赖外部两端**：`uvx` + ghost + 支持 tool calling 的模型端点，任一缺失聊天就不可用；参数校验只做必需字段与基本类型（浅校验），不是完整 JSON Schema 校验。
 - **ghost 版本未固定**：工具名与返回结构来自上游，上游改名或换结构会影响聊天（投屏不受影响）；真机冒烟清单见[上一节](#真机冒烟手动尚未在本环境执行)。
@@ -554,7 +549,7 @@ install.sh               一键安装入口（Linux x64 / macOS arm64），自�
 installer/server.py      本地回环安装向导 HTTP 服务（检测/装依赖/配置/启动）
 installer/web/index.html 向导单页界面
 scripts/make-release.sh  从 git tag 构建发布 tar.gz（剔除 engine/node_modules/state）
-scripts/setup.mjs        克隆/构建/打补丁固定版本引擎，附带检测 uvx/uv
+scripts/setup.mjs        安装/构建/校验补丁（引擎源码已入库），附带检测 uvx/uv
 scripts/start.mjs        启动编排：连接模式解析、资源复制、进程管理、装配聊天后端、就绪等待
 server/adb.mjs           ADB 可用性检查、设备发现、动态序列号与无线 pair/connect/重连
 server/connection-config.mjs  state/connection.json 连接模式持久化与环境变量解析

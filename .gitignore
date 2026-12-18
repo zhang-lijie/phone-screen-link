@@ -1,5 +1,10 @@
-engine/
-engine
+# Vendored engine (GPL-3.0, see engine/UPSTREAM.md): only regenerable or
+# downloaded artifacts are ignored -- the source itself is committed.
+engine/node_modules/
+engine/dist/
+engine/seed/
+engine/dependencies/
+engine/*.log
 node_modules/
 state/
 *.log

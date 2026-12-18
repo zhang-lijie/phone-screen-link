@@ -1,0 +1,255 @@
+/* Stream + toolbar styles shared by the home-page bundle and the ws-scrcpy library bundle.
+ *
+ * This file is also loaded standalone by embed.html (which does NOT link app.css),
+ * so it must self-contain every theme variable the stream/toolbar styling depends on.
+ * Light-mode auto-detection uses prefers-color-scheme, but an explicit
+ * data-theme="light"/"dark" attribute on <html> wins.
+ *
+ * Two groups of tokens:
+ * - The stream tokens (--control-buttons-bg-color, --svg-button-fill,
+ *   --svg-checkbox-bg-color) are defined ONLY here; app.css imports this file
+ *   and does not repeat them.
+ * - The overlay tokens (--controls-bg-color, --text-color, --warning-color,
+ *   --info-color, --button-text-color, --button-border-color) are app-wide and
+ *   canonically live in app.css. They are copied here, with app.css's values,
+ *   because the locked notice and the clipboard prompt over the video use them
+ *   and embed.html has no app.css to supply them. On app.css pages its own
+ *   definitions come later with the same values, so nothing changes there.
+ *   design-tokens.test.ts holds the two copies equal in both themes.
+ */
+
+:root,
+[data-theme="dark"] {
+    --control-buttons-bg-color: #2d3741;
+    --svg-button-fill: #ffffff;
+    --svg-checkbox-bg-color: #10b981;
+    /* Overlay tokens: copies of app.css's dark values. */
+    --controls-bg-color: rgba(45, 55, 65, 0.8);
+    --text-color: #e0e0e0;
+    --warning-color: #fb923c;
+    --info-color: #60a5fa;
+    --button-text-color: hsl(214, 82%, 76%);
+    --button-border-color: #444444;
+}
+
+@media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+        --control-buttons-bg-color: #f8f9fa;
+        --svg-button-fill: #495057;
+        --svg-checkbox-bg-color: #198754;
+        /* Overlay tokens: copies of app.css's light values. */
+        --controls-bg-color: rgba(248, 249, 250, 0.8);
+        --text-color: #212529;
+        --warning-color: #b45309;
+        --info-color: #0969da;
+        --button-text-color: #0d6efd;
+        --button-border-color: #c0c6cc;
+    }
+}
+
+[data-theme="light"] {
+    --control-buttons-bg-color: #f8f9fa;
+    --svg-button-fill: #495057;
+    --svg-checkbox-bg-color: #198754;
+    /* Overlay tokens: copies of app.css's light values. */
+    --controls-bg-color: rgba(248, 249, 250, 0.8);
+    --text-color: #212529;
+    --warning-color: #b45309;
+    --info-color: #0969da;
+    --button-text-color: #0d6efd;
+    --button-border-color: #c0c6cc;
+}
+
+/* Stream layout: device-view is a flex row (video | toolbar). Video cell uses
+ * CSS grid so the video-layer and touch-layer stack in the same cell — this
+ * replaces legacy position:absolute layers which broke parent auto-sizing.
+ * DOM order is toolbar-first; the toolbar uses `order: 1` to appear right.
+ *
+ * Defaults deliberately DO NOT use flex:1 — that would force the container to
+ * stretch to max height in fit-content parents (like the ConnectModal frame),
+ * leaving dead space below a smaller canvas. Full-body embed contexts that
+ * need the stream to fill the viewport opt in via body[data-embed-entry]
+ * below. */
+.device-view {
+    display: flex;
+    flex-direction: row;
+    min-width: 0;
+    min-height: 0;
+}
+
+.video {
+    display: grid;
+    min-width: 0;
+    min-height: 0;
+    place-items: center;
+    background-color: #000;
+    /* Grid layout + the canvas max-width/max-height caps control the displayed
+     * cell size with correct aspect; `.video` itself stays auto. The device
+     * resolution is exposed as the --video-width / --video-height custom props
+     * (set by the player's setScreenInfo) instead of an inline width/height, so
+     * no `!important` is needed to keep the cell auto-sized. (#106) */
+    width: auto;
+    height: auto;
+}
+
+/* Viewport-based max caps on the canvas layers. Canvas elements preserve
+ * intrinsic aspect ratio when both max-width and max-height are set, so these
+ * make the canvas shrink-to-fit the viewport while preserving the device
+ * aspect ratio. (The player's `calculateScreenInfoForBounds` never runs
+ * because `resizeVideoToBounds` is false on every subclass — so CSS alone
+ * has to do the sizing.) Modal context overrides these with narrower caps. */
+.video-layer {
+    grid-area: 1 / 1;
+    max-width: calc(100vw - 3.715rem);
+    max-height: 100vh;
+}
+
+/* Shown over the canvas while the device reports its keyguard is up. Android
+ * will not let anything capture the lock screen, so the stream is legitimately
+ * black and there is nothing to fix on our side — the point is to say so
+ * instead of leaving a black rectangle with no explanation. */
+.stream-locked-notice {
+    grid-area: 1 / 1;
+    align-self: center;
+    justify-self: center;
+    z-index: 2;
+    padding: 0.6rem 1rem;
+    border: 1px solid var(--warning-color);
+    border-radius: 4px;
+    background-color: var(--controls-bg-color);
+    color: var(--warning-color);
+    font-size: 0.85rem;
+    text-align: center;
+    /* Never swallow touches meant for the device. */
+    pointer-events: none;
+}
+
+.stream-locked-notice[hidden] {
+    display: none;
+}
+
+/* Offered when the browser refuses to put the device's clipboard on this
+ * computer's clipboard by itself (Safari and Firefox may only allow it from a
+ * click, and an iframe embed without clipboard-write refuses it outright). Same
+ * look as the locked notice, but it takes clicks, so it sits at the top edge:
+ * not over the middle of the picture, and not over the device's navigation bar
+ * or keyboard at the bottom, which the user may need while it is showing. */
+.stream-clipboard-prompt {
+    grid-area: 1 / 1;
+    align-self: start;
+    justify-self: center;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin-top: 0.75rem;
+    padding: 0.4rem 0.6rem;
+    border: 1px solid var(--info-color);
+    border-radius: 4px;
+    background-color: var(--controls-bg-color);
+    color: var(--text-color);
+    font-size: 0.85rem;
+}
+
+/* The class's `display: flex` would otherwise outrank the UA's [hidden] rule. */
+.stream-clipboard-prompt[hidden] {
+    display: none;
+}
+
+/* Both can show at once (the device locks while a copy is on offer). Centred,
+ * the notice would run into the top-edge prompt on a short stream, so while the
+ * prompt shows the notice moves to the bottom edge instead. It ignores the
+ * pointer, so taps on the navigation bar under it still reach the device.
+ * StreamClientScrcpy puts the prompt before the notice in the DOM so this
+ * sibling rule can match. */
+.stream-clipboard-prompt:not([hidden]) ~ .stream-locked-notice {
+    align-self: end;
+    margin-bottom: 0.75rem;
+}
+
+.stream-clipboard-prompt > button {
+    padding: 0.1rem 0.4rem;
+    border: 1px solid var(--button-border-color);
+    border-radius: 4px;
+    background: transparent;
+    color: var(--button-text-color);
+    font: inherit;
+    cursor: pointer;
+}
+
+.control-wrapper > input[type="checkbox"] {
+    display: none;
+}
+
+.control-wrapper > label.control-button {
+    display: block;
+    margin: 0.571rem auto;
+}
+
+.control-wrapper > input[type="checkbox"].two-images:checked + label > svg.image-on {
+    display: block;
+}
+
+.control-wrapper > input[type="checkbox"].two-images:not(:checked) + label > svg.image-on {
+    display: none;
+}
+
+.control-wrapper > input[type="checkbox"].two-images:checked + label > svg.image-off {
+    display: none;
+}
+
+.control-wrapper > input[type="checkbox"].two-images:not(:checked) + label > svg.image-off {
+    display: block;
+}
+
+.control-wrapper > input[type="checkbox"]:checked + label > svg {
+    fill: var(--svg-checkbox-bg-color);
+}
+
+.touch-layer {
+    grid-area: 1 / 1;
+    max-width: calc(100vw - 3.715rem);
+    max-height: 100vh;
+}
+
+.control-buttons-list {
+    flex-shrink: 0;
+    width: 3.715rem;
+    background-color: var(--control-buttons-bg-color);
+    order: 1; /* DOM order is toolbar-first, but we want video-left toolbar-right */
+}
+
+/* Embed page (embed.html) marks its body with data-embed-entry. The stream
+ * container fills the viewport, but the video cell itself stays content-sized
+ * so canvas + toolbar hug together as a pair — matches the legacy float:right
+ * look where the toolbar is flush against the mirror's right edge. Without
+ * justify-end the pair sits left and portrait devices leave the toolbar
+ * marooned at the far right. Modal contexts (fit-content frame) skip this. */
+body[data-embed-entry] .device-view {
+    flex: 1;
+    justify-content: flex-end;
+}
+
+.control-button {
+    margin: 0.571rem auto;
+    padding: 0;
+    display: block;
+    width: 2.143rem;
+    height: 2.143rem;
+    border: none;
+    opacity: 0.75;
+    background-color: var(--control-buttons-bg-color);
+    overflow: hidden;
+}
+
+.control-button:hover {
+    opacity: 1;
+}
+
+/* biome-ignore lint/style/noDescendingSpecificity: intentional source order; reordering would change the cascade */
+.control-button > svg {
+    fill: var(--svg-button-fill);
+    width: 100%;
+    height: 100%;
+    display: block;
+}

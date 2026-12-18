@@ -1,0 +1,350 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+# Workflow-level default permissions. Per-job blocks override with their
+# own narrower writes (id-token + attestations on build legs, contents:write
+# on publish). The prepare leg inherits this read-only default. Closes
+# OpenSSF Scorecard alert #16 (TokenPermissionsID, no topLevel permission
+# defined) — see §31 in todo_ws_scrcpy_web.md.
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read   # Only needs to read the checked-out tag — no writes
+    outputs:
+      channel: ${{ steps.channel.outputs.channel }}
+      signing_mode: ${{ steps.signing.outputs.mode }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.x
+      - id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - id: channel
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == *-beta* ]]; then
+            echo "channel=beta" >> "$GITHUB_OUTPUT"
+          else
+            echo "channel=stable" >> "$GITHUB_OUTPUT"
+          fi
+      - id: signing
+        env:
+          # Generic signing-mode gate. Set this secret when a code-signing
+          # path is wired in (was SIGNPATH_API_TOKEN until SignPath Foundation
+          # declined the OSS application — see CHANGELOG [Unreleased]).
+          # Renamed so a successor signer can plug in without further renaming.
+          SIGNING_API_TOKEN: ${{ secrets.SIGNING_API_TOKEN }}
+        run: |
+          if [ -n "$SIGNING_API_TOKEN" ]; then
+            echo "mode=signed" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
+          fi
+      - run: node scripts/assert-version-sync.mjs ${{ github.ref_name }}
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    permissions:
+      id-token: write       # Sigstore OIDC for attest-build-provenance
+      attestations: write   # Write attestation to repo via Attestations API
+      contents: read        # Explicit (per-job block replaces defaults)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.x
+          cache: npm
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 10.x
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      # vpk is installed with --tool-path into the
+      # app's own dependencies/vpk/v<version>/ and invoked by absolute path --
+      # never `-g` + bare `vpk`, which resolves through PATH. The version is not
+      # pinned here: scripts/vpk-path.mjs derives it from the resolved `velopack`
+      # npm dependency in package-lock.json, because the client library and the
+      # packaging CLI must agree on the release-feed serialization. This step
+      # pre-fetches so a NuGet failure surfaces here rather than mid-pack.
+      - name: Fetch app-local vpk
+        run: node scripts/vpk-path.mjs
+      - run: npm ci --omit=dev
+      - run: npm run build
+      - run: cargo build --release --workspace
+      - run: node scripts/fetch-servy.mjs
+      - name: Fetch + stage seed Node binary (first-run bootstrap)
+        run: node scripts/fetch-node.mjs
+      - run: node scripts/stage-publish.mjs
+
+      - name: Upload unsigned exes
+        if: needs.prepare.outputs.signing_mode == 'signed'
+        id: upload-unsigned-exes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows-exes
+          path: |
+            publish/ws-scrcpy-web-launcher.exe
+            publish/ws-scrcpy-web-tray.exe
+      # FUTURE SIGNER: wire the inner-exes signing step here.
+      #   Input  — artifact `unsigned-windows-exes` (uploaded above when signing_mode == 'signed').
+      #   Output — signed `ws-scrcpy-web-launcher.exe` + `ws-scrcpy-web-tray.exe` placed in `publish/`
+      #            before the `vpk pack` step below picks them up.
+      # Previous implementation used `signpath/github-action-submit-signing-request@v2`; SignPath
+      # Foundation declined the OSS application (see CHANGELOG [Unreleased]). Replace this comment
+      # block with the chosen signer's action when a path is selected.
+
+      - name: vpk pack (PerMachine MSI)
+        shell: pwsh
+        run: |
+          # PerMachine MSI is the only Windows install artifact (v0.1.22 dropped
+          # Setup.exe; vpk still emits one as a side effect of `--msi`, we just
+          # don't publish it). `--instLocation PerMachine` sets the install SCOPE
+          # (all-users, elevated) -- it does NOT set the directory. vpk's raw MSI
+          # defaults INSTALLFOLDER to the DRIVE ROOT (C:\ws-scrcpy-web); the
+          # Program-Files install this project shipped for weeks came from the
+          # dropped Setup.exe, not the MSI. The next step reparents INSTALLFOLDER
+          # to C:\Program Files\WsScrcpyWeb; the launcher's veloapp-install hook
+          # grants the ProgramData ACL at install time.
+          #
+          # $vpk is the absolute path under dependencies/vpk/v<version>/ (the
+          # resolver already fetched it above; this call is a no-op lookup).
+          $vpk = node scripts/vpk-path.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'could not resolve the app-local vpk' }
+          & $vpk pack `
+            --packId WsScrcpyWeb `
+            --packVersion ${{ needs.prepare.outputs.version }} `
+            --packDir publish `
+            --mainExe ws-scrcpy-web-launcher.exe `
+            --packTitle "ws-scrcpy-web" `
+            --packAuthors "ws-scrcpy-web contributors" `
+            --channel ${{ needs.prepare.outputs.channel }} `
+            --icon assets/tray-icon.ico `
+            --msi `
+            --instLocation PerMachine `
+            -o Releases
+
+      - name: Default MSI install dir to Program Files
+        shell: pwsh
+        run: |
+          # vpk's MSI defaults INSTALLFOLDER to the drive root; this reparents it
+          # under ProgramFiles64Folder so the shipped MSI installs to
+          # C:\Program Files\WsScrcpyWeb by default in every mode (double-click and
+          # /qn). Runs BEFORE signing so the signature covers the patched MSI. The
+          # script self-verifies and throws if the reparent did not take, so a
+          # silent regression to the drive root fails the release loudly.
+          Get-ChildItem Releases/*.msi | ForEach-Object {
+            ./scripts/msi-default-programfiles.ps1 -Msi $_.FullName
+          }
+
+      - name: Upload unsigned MSI
+        if: needs.prepare.outputs.signing_mode == 'signed'
+        id: upload-unsigned-msi
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows-msi
+          path: Releases/*.msi
+      # FUTURE SIGNER: wire the MSI signing step here.
+      #   Input  — artifact `unsigned-windows-msi` (uploaded above when signing_mode == 'signed').
+      #   Output — signed `*.msi` placed back into `Releases/` for the publish job to upload.
+      # Same Authenticode policy that signs the inner exes generally signs the MSI as well; if the
+      # chosen signer requires a separate policy/profile for MSI vs PE, split them when wiring.
+      # Previous implementation used `signpath/github-action-submit-signing-request@v2`.
+
+      # Generate Sigstore-backed build-provenance attestations for the Windows
+      # release artifacts. Links each artifact to its workflow run + commit +
+      # actor. Verify post-publish with:
+      #   gh attestation verify <artifact> --repo bilbospocketses/ws-scrcpy-web
+      # FUTURE SIGNER: when Authenticode signing lands above, this step then
+      # covers the signed MSI rather than the unsigned one — attestation
+      # subject is the file content at this step's evaluation time.
+      - name: Attest Windows build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            Releases/*.msi
+            Releases/*-Portable.zip
+            Releases/*.nupkg
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-final
+          path: |
+            Releases/*.msi
+            Releases/*-Portable.zip
+            Releases/*.nupkg
+            Releases/releases.${{ needs.prepare.outputs.channel }}.json
+
+  build-linux:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write       # Sigstore OIDC for attest-build-provenance
+      attestations: write   # Write attestation to repo via Attestations API
+      contents: read        # Explicit (per-job block replaces defaults)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.x
+          cache: npm
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 10.x
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl-tools (linker for musl target)
+        # The `rm` is the same guard ci.yml carries, and it matters MORE here.
+        # `apt-get update` refreshes every apt source on the runner, including
+        # the Google Chrome repo the GitHub image ships preinstalled — a repo
+        # nothing in this job wants. On 2026-09-09 Google's index served a
+        # `Packages.gz` that did not match the SHA256 in its own `Release`
+        # file, apt aborted on the mismatch, and four unrelated PRs went red
+        # for the better part of an hour. Re-running reproduced it, so it was
+        # an outage rather than a flake.
+        #
+        # In CI that costs a re-run. Here it would fail a RELEASE: this job
+        # publishes the MSI, AppImage and portable ZIP, so a third party's bad
+        # index would block shipping over a package we never install.
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/google-chrome.list
+          sudo apt-get update && sudo apt-get install -y musl-tools
+      # Same app-local vpk as the Windows leg, resolved
+      # by scripts/vpk-path.mjs into dependencies/vpk/v<version>/ (binary is
+      # `vpk`, not `vpk.exe`, here). package-linux.mjs resolves it again at pack
+      # time; this step pre-fetches so a NuGet failure surfaces early.
+      - name: Fetch app-local vpk
+        run: node scripts/vpk-path.mjs
+      - run: npm ci --omit=dev
+      - run: npm run build
+      - name: Build launcher (musl-static — no glibc dependency)
+        run: cargo build --release --workspace --target x86_64-unknown-linux-musl
+      - name: Verify launcher is statically linked
+        run: |
+          BIN=target/x86_64-unknown-linux-musl/release/ws-scrcpy-web-launcher
+          file "$BIN"
+          ldd "$BIN" || true   # ldd exits nonzero on a fully-static binary — that is the goal
+      - name: Fetch + stage seed Node binary (first-run bootstrap)
+        run: node scripts/fetch-node.mjs
+      - run: node scripts/stage-publish.mjs
+      - run: node scripts/package-linux.mjs
+
+      - name: Upload unsigned AppImage
+        if: needs.prepare.outputs.signing_mode == 'signed'
+        id: upload-unsigned-appimage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-linux-appimage
+          path: Releases/*.AppImage
+      # FUTURE SIGNER: wire the AppImage signing step here (if a Linux signing path is selected).
+      #   Input  — artifact `unsigned-linux-appimage` (uploaded above when signing_mode == 'signed').
+      #   Output — detached signature `*.AppImage.sig` placed in `Releases/` next to the AppImage,
+      #            for the publish job to upload alongside the binary.
+      # Previous implementation used `signpath/github-action-submit-signing-request@v2` configured
+      # for detached GPG; Trusted Signing / Azure Artifact Signing is Authenticode-only and cannot
+      # cover Linux. A self-managed GPG key in CI secrets is one viable replacement; another is to
+      # ship Linux unsigned and rely on `SHA256SUMS` only.
+
+      # Generate Sigstore-backed build-provenance attestation for the AppImage.
+      # Verify post-publish with:
+      #   gh attestation verify <artifact>.AppImage --repo bilbospocketses/ws-scrcpy-web
+      - name: Attest Linux build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'Releases/*.AppImage'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-final
+          path: |
+            Releases/*.AppImage
+            Releases/*.AppImage.sig
+            Releases/*.nupkg
+            Releases/releases.linux-${{ needs.prepare.outputs.channel }}.json
+
+  publish:
+    needs: [prepare, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.x
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts/
+
+      # The Playwright suite bundle qa-harness mounts into its Linux runner
+      # (P3 §8 artifacts 2 and 3): tests/, both Playwright configs, the manifest
+      # and the lockfile — no app source, no dist. No `npm ci` here: the script
+      # needs only node built-ins and the system tar (absolute path, never $PATH).
+      # The manifest's runner.playwrightVersion is checked against the lockfile
+      # before anything is archived, so a stale manifest fails this job rather
+      # than the harness.
+      - name: Build the QA suite bundle
+        run: node scripts/build-suite-bundle.mjs --out artifacts/suite
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          find . -type f \( -name '*.msi' -o -name '*.AppImage' -o -name '*.AppImage.sig' -o -name '*-Portable.zip' -o -name '*.nupkg' -o -name '*.tar.gz' \) -exec sha256sum {} \; > ../SHA256SUMS
+          cd ..
+          cat SHA256SUMS
+
+      - name: Generate release notes
+        run: |
+          UNSIGNED_FLAG=""
+          if [ "${{ needs.prepare.outputs.signing_mode }}" = "unsigned" ]; then
+            UNSIGNED_FLAG="--unsigned"
+          fi
+          node scripts/extract-changelog.mjs ${{ github.ref_name }} $UNSIGNED_FLAG > release-notes.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        with:
+          # v0.1.23 (item 8 of §1e): no prerelease flag for beta tags. Velopack
+          # does NOT query /releases/latest (an earlier version of this comment
+          # said it did). Its GithubSource lists /releases?per_page=10&page=1
+          # and, created without prerelease (as AutoSource creates it), DROPS
+          # every release flagged prerelease (velopack 1.2.161
+          # sources/github.rs:77-89) — so flagging beta tags as prereleases
+          # broke discovery for beta-channel users. Since 2026-10-04 the app no
+          # longer uses GithubSource at all: it finds the selected
+          # channel's newest release through the releases API itself and reads
+          # that release's download folder (src/server/updateFeedResolver.ts).
+          # Channel separation is the per-channel releases.<channel>.json feed
+          # file (see the `files:` block below). The app SKIPS any release
+          # flagged prerelease -- that flag is the rollback lever
+          # (docs/RELEASING.md) -- so it must stay off here.
+          #
+          # make_latest: true — every published release claims the Latest
+          # badge. Neither Velopack nor the app reads /releases/latest, so the
+          # badge does not decide what updates are found; it is the release
+          # the Releases page and the README's download links lead with. The
+          # earlier 'legacy' value (meant to fix releases-page sort drift) left
+          # the badge stuck at v0.1.30-beta.9 across the beta.10-18 push on
+          # 2026-05-28.
+          make_latest: true
+          body_path: release-notes.md
+          files: |
+            artifacts/windows-final/*.msi
+            artifacts/windows-final/*-Portable.zip
+            artifacts/windows-final/*.nupkg
+            artifacts/windows-final/releases.${{ needs.prepare.outputs.channel }}.json
+            artifacts/linux-final/*.AppImage
+            artifacts/linux-final/*.AppImage.sig
+            artifacts/linux-final/*.nupkg
+            artifacts/linux-final/releases.linux-${{ needs.prepare.outputs.channel }}.json
+            artifacts/suite/*.tar.gz
+            artifacts/suite/*.tar.gz.sha256
+            SHA256SUMS

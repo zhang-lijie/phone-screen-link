@@ -591,9 +591,9 @@ export function setup() {
     return;
   }
 
-  // The clone target does not exist yet, so it runs from the project root;
-  // every other command runs inside the engine checkout.
-  run('git', ['clone', '--depth', '1', '--branch', ENGINE_TAG, ENGINE_REPO, engineDir()], projectDir);
+  // The engine source is vendored in this repo (engine/), so setup no longer
+  // clones it: install deps, re-check the patches (idempotent), stage the
+  // runtime binaries and build. See engine/UPSTREAM.md for the upstream tag.
   run('npm', ['install'], engineDir());
   applyEnginePatches();
   run('npm', ['run', 'stage-seed'], engineDir());

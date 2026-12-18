@@ -1,0 +1,162 @@
+import { ACTION } from '../../common/Action';
+import type { ParamsStreamScrcpy } from '../../types/ParamsStreamScrcpy';
+import { StreamClientScrcpy } from '../googDevice/client/StreamClientScrcpy';
+import Size from '../Size';
+import VideoSettings from '../VideoSettings';
+import type { StartStreamOptions, StreamHandle, StreamInfo } from './types';
+
+/**
+ * Public facade over StreamClientScrcpy for programmatic stream control.
+ *
+ * Usage:
+ *   const handle = startStream(containerEl, 'device-serial', { codec: 'h265' });
+ *   handle.stop();
+ */
+
+const ACTIVE_STREAM_ATTR = 'data-ws-scrcpy-active';
+
+// Optional async hooks that Task 3 will add to StreamClientScrcpy. We assign
+// them here defensively so the API contract is future-proof; they are no-ops
+// on the current StreamClientScrcpy instance until Task 3 wires them in.
+interface StreamClientInstanceHooks {
+    onMetadataReceived?: (info: StreamInfo) => void;
+    onErrorReceived?: (err: Error) => void;
+    onResizeReceived?: (info: { width: number; height: number }) => void;
+}
+
+export function startStream(container: HTMLElement, deviceId: string, options: StartStreamOptions = {}): StreamHandle {
+    if (!deviceId || typeof deviceId !== 'string') {
+        throw new Error('startStream: deviceId is required');
+    }
+    if (container.hasAttribute(ACTIVE_STREAM_ATTR)) {
+        throw new Error('startStream: container already has an active stream; call stop() first');
+    }
+    container.setAttribute(ACTIVE_STREAM_ATTR, '1');
+
+    let isConnected = false;
+    let stopFn: (() => void) | undefined;
+
+    const codecMap: Record<NonNullable<StartStreamOptions['codec']>, string> = {
+        h264: 'h264',
+        h265: 'h265',
+        av1: 'av1',
+        vp8: 'vp8',
+        vp9: 'vp9',
+    };
+    const videoCodec = options.codec ? codecMap[options.codec] : undefined;
+
+    // Fit to screen off needs a max size to mean anything. Without one, scrcpy
+    // would stream at native size (3840x2160 on a 4K TV), which no caller asks
+    // for on purpose: the config dialog saves fit off with blank max width and
+    // height, and the card's connect link reads fit off for any device with no
+    // saved settings. Both were sized to the viewport before #981, so keep that.
+    const fitToScreen = (options.fitToScreen ?? true) || !options.maxSize;
+
+    // Build the params object. The video knobs (bitrate, maxFps, maxSize,
+    // iFrameInterval, codecOptions, displayId) do NOT belong on
+    // ParamsStreamScrcpy — they live on VideoSettings, which StreamClientScrcpy
+    // reads via player.getVideoSettings() when assembling the stream URL
+    // (see buildStreamUrl). So we pass them via the 4th arg of
+    // StreamClientScrcpy.start() rather than sneaking them onto params.
+    const params: ParamsStreamScrcpy = {
+        action: ACTION.STREAM_SCRCPY,
+        udid: deviceId,
+        player: 'webcodecs',
+        hostname: options.host ?? '',
+        port: options.port ?? 0,
+        secure: options.secure ?? false,
+        pathname: options.pathname ?? '',
+        fitToScreen,
+        ...(videoCodec !== undefined ? { videoCodec } : {}),
+        ...(options.encoder !== undefined ? { encoderName: options.encoder } : {}),
+        ...(typeof options.audio === 'boolean' ? { audioEnabled: options.audio } : {}),
+        ...(options.audioSource !== undefined ? { audioSource: options.audioSource } : {}),
+        ...(options.audioCodec !== undefined ? { audioCodec: options.audioCodec } : {}),
+    };
+
+    // Only build a VideoSettings when the caller actually provided one of the
+    // relevant knobs; otherwise pass undefined and let StreamClientScrcpy fall
+    // back to the player's default (WebCodecsPlayer.preferredVideoSettings).
+    let videoSettings: VideoSettings | undefined;
+    if (
+        options.bitrate !== undefined ||
+        options.maxFps !== undefined ||
+        options.maxSize !== undefined ||
+        options.iFrameInterval !== undefined ||
+        options.codecOptions !== undefined ||
+        options.displayId !== undefined
+    ) {
+        videoSettings = new VideoSettings({
+            bitrate: options.bitrate ?? 8000000,
+            maxFps: options.maxFps ?? 15,
+            iFrameInterval: options.iFrameInterval ?? 2,
+            bounds: options.maxSize !== undefined ? new Size(options.maxSize, options.maxSize) : new Size(0, 0),
+            sendFrameMeta: false,
+            lockedVideoOrientation: -1,
+            displayId: options.displayId,
+            codecOptions: options.codecOptions,
+        });
+    }
+
+    let streamInstance: any;
+    try {
+        const { instance, stop } = StreamClientScrcpy.start(
+            params,
+            undefined,
+            fitToScreen,
+            videoSettings,
+            container,
+            () => {
+                isConnected = false;
+                options.onDisconnect?.();
+            },
+            options.deviceKind,
+        );
+        streamInstance = instance;
+        stopFn = () => {
+            stop();
+            container.removeAttribute(ACTIVE_STREAM_ATTR);
+        };
+        // Task 3 will make these hooks functional on StreamClientScrcpy.
+        // Until then, these assignments silently create inert properties on
+        // the instance — no runtime error.
+        const hooked = instance as unknown as StreamClientInstanceHooks;
+        hooked.onMetadataReceived = (info: StreamInfo) => {
+            isConnected = true;
+            options.onConnect?.(info);
+        };
+        hooked.onErrorReceived = (err: Error) => {
+            // A failed stream reports here INSTEAD of the disconnect callback
+            // above, so it must clear the flag too.
+            isConnected = false;
+            options.onError?.(err);
+        };
+        hooked.onResizeReceived = (info: { width: number; height: number }) => {
+            options.onResize?.(info);
+        };
+    } catch (err) {
+        container.removeAttribute(ACTIVE_STREAM_ATTR);
+        // A start failure is reported through onError only, and the caller
+        // still gets a handle (isConnected false, stop() a no-op). Rethrowing
+        // here reported the one failure twice.
+        options.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+
+    let stopped = false;
+    return {
+        setAudioVolume(volume: number): void {
+            streamInstance?.setAudioVolume?.(volume);
+        },
+        stop(): void {
+            if (stopped) return;
+            stopped = true;
+            stopFn?.();
+        },
+        get isConnected() {
+            return isConnected;
+        },
+        get deviceId() {
+            return deviceId;
+        },
+    };
+}

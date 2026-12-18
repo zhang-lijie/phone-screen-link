@@ -1,0 +1,90 @@
+{
+  "name": "ws-scrcpy-web",
+  "version": "0.5.13",
+  "description": "Browser-based Android screen mirroring and control, powered by scrcpy",
+  "license": "GPL-3.0-only",
+  "author": "bilbospocketses",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bilbospocketses/ws-scrcpy-web.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bilbospocketses/ws-scrcpy-web/issues"
+  },
+  "homepage": "https://github.com/bilbospocketses/ws-scrcpy-web#readme",
+  "keywords": [
+    "scrcpy",
+    "android",
+    "screen-mirroring",
+    "adb",
+    "websocket",
+    "webcodecs",
+    "remote-control",
+    "android-tv"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build:dev": "npm run clean && webpack --config webpack/ws-scrcpy-web.dev.ts --stats-error-details",
+    "build": "npm run clean && webpack --config webpack/ws-scrcpy-web.prod.ts --stats-error-details && npm run build:types",
+    "build:types": "node scripts/build-types.js",
+    "stage-seed": "node scripts/stage-seed-node-pty.mjs && node scripts/stage-seed-scrcpy-server.mjs && node scripts/fetch-node.mjs",
+    "start": "npm run stage-seed && npm run build && node scripts/dev-supervisor.mjs",
+    "start:no-supervisor": "npm run build && node dist/index.js",
+    "test": "vitest run",
+    "lint": "npx @biomejs/biome check",
+    "format": "npx @biomejs/biome check --write",
+    "fetch-prebuilts": "node scripts/fetch-prebuilts.mjs",
+    "version:bump": "node scripts/bump-version.mjs",
+    "version:check": "node scripts/assert-version-sync.mjs",
+    "version:check-blobs": "node scripts/assert-bump-blob-sync.mjs",
+    "package:stage": "node scripts/stage-publish.mjs",
+    "package:linux": "node scripts/package-linux.mjs",
+    "package:pack": "node -e \"if (process.platform !== 'win32') { console.log('package:pack is Windows-only; use package:linux for AppImage'); process.exit(0); } const cp = require('child_process'); const fs = require('fs'); const path = require('path'); const v = process.env.npm_package_version; const channel = v.includes('-beta') ? 'beta' : 'stable'; const started = Date.now(); import('./scripts/vpk-path.mjs').then(m => { const r = cp.spawnSync(m.ensureVpk(), ['pack','--packId','WsScrcpyWeb','--packVersion',v,'--packDir','publish','--mainExe','ws-scrcpy-web-launcher.exe','--packTitle','ws-scrcpy-web','--packAuthors','ws-scrcpy-web contributors','--channel',channel,'--icon','assets/tray-icon.ico','--msi','--instLocation','PerMachine','-o','Releases'], {stdio:'inherit'}); if (r.status !== 0) process.exit(r.status ?? 1); const msis = fs.readdirSync('Releases').filter(f => f.endsWith('.msi')).map(f => path.join('Releases', f)).filter(f => fs.statSync(f).mtimeMs >= started - 1000); if (msis.length === 0) { console.error('package:pack: vpk pack wrote no MSI'); process.exit(1); } for (const msi of msis) { const p = cp.spawnSync('pwsh', ['-NoProfile','-File','scripts/msi-default-programfiles.ps1','-Msi',path.resolve(msi)], {stdio:'inherit'}); if (p.error) console.error('package:pack: could not run pwsh: ' + p.error.message); if (p.status !== 0) process.exit(p.status ?? 1); } });\"",
+    "release-notes": "node scripts/extract-changelog.mjs $npm_package_version",
+    "test:e2e": "playwright test",
+    "test:e2e:docker": "playwright test --config playwright.docker.config.ts",
+    "test:e2e:device": "QA_DEVICE=1 QA_EXTERNAL_STACK=1 playwright test --config playwright.docker.config.ts",
+    "test:e2e:types": "tsc -p tests/e2e --noEmit"
+  },
+  "dependencies": {
+    "@sigstore/bundle": "^5.0.0",
+    "@sigstore/tuf": "^5.0.0",
+    "@sigstore/verify": "^4.1.2",
+    "openpgp": "6.3.2",
+    "velopack": "^1.2.161",
+    "ws": "^8.22.1"
+  },
+  "optionalDependencies": {
+    "node-pty": "^1.1.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.4",
+    "@playwright/test": "^1.64.1",
+    "@swc/core": "^1.16.21",
+    "@types/node": "^24.19.2",
+    "@types/ws": "^8",
+    "@xterm/addon-attach": "^0.12.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "css-loader": "^7.1.5",
+    "dts-bundle-generator": "^9.5.1",
+    "jsdom": "^30.1.3",
+    "mini-css-extract-plugin": "^2.6.1",
+    "style-loader": "^4.0.0",
+    "swc-loader": "^0.2.7",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.5",
+    "webpack": "^5.112.2",
+    "webpack-cli": "^7.3.1"
+  },
+  "overrides": {
+    "fast-uri": "^3.1.5",
+    "dts-bundle-generator": {
+      "typescript": "6.0.3"
+    }
+  }
+}

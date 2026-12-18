@@ -30,12 +30,13 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/$TOP"
 
-# Archive the tagged tree; our own code + installer only. No engine/node_modules/state.
+# Archive the tagged tree; our own code + installer only. No node_modules/state.
 git archive "$TAG" | tar -x -C "$WORK/$TOP"
 
-# Remove paths that must not ship in a source-style release bundle.
+# Remove paths that must not ship in a source-style release bundle. The engine
+# source IS shipped now (it is vendored in the repo); only its generated dirs
+# would be excluded, and git archive never includes them.
 rm -rf "$WORK/$TOP"/tests \
-       "$WORK/$TOP/engine" \
        "$WORK/$TOP/node_modules" \
        "$WORK/$TOP/state" \
        "$WORK/$TOP/.git" \
